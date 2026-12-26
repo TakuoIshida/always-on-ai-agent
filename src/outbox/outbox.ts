@@ -132,17 +132,21 @@ function claim(
  * - 予定が始まっていたら、送らずに expired にする。
  * - 送信に成功した通知が今日（日本時間）3 件に達したら、残りは次の日に持ち越す。
  * - 失敗したら pending に戻し、次の巡回で送り直す。MAX_ATTEMPTS 回で failed にする。
+ *
+ * 時刻は、巡回の開始時刻でなく、ここが動く時点の実時刻（clock）で読む。
+ * 巡回の前段（受信箱）や先の送信が長引いても、送る直前の時刻で判定するため。
  */
 export async function flushOutbox(
-  context: { storage: DurableObjectStorage; now: Date },
+  context: { storage: DurableObjectStorage; clock?: () => Date },
   sender: NotificationSender | undefined,
 ): Promise<void> {
   const sql = context.storage.sql;
-  const nowMs = context.now.getTime();
+  const clock = context.clock ?? (() => new Date());
+  const startedAt = clock();
 
-  releaseStaleClaims(sql, nowMs);
-  expireStarted(sql, nowMs);
-  if (isQuietHours(context.now)) return;
+  releaseStaleClaims(sql, startedAt.getTime());
+  expireStarted(sql, startedAt.getTime());
+  if (isQuietHours(startedAt)) return;
 
   // 始まるのが早い予定から。1 回の巡回で試すのは、1 日の上限の件数まで。
   const candidates = sql
@@ -159,7 +163,11 @@ export async function flushOutbox(
   }
 
   for (const { id } of candidates) {
-    const claimed = claim(sql, id, context.now);
+    // 1 件ごとに、送る直前の時刻で判定する。先の送信の間に 22:00 や予定の開始をまたいだら送らない。
+    const now = clock();
+    if (isQuietHours(now)) break;
+    const nowMs = now.getTime();
+    const claimed = claim(sql, id, now);
     if (!claimed) continue;
 
     const result = isNotificationKind(claimed.kind)
