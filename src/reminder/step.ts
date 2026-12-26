@@ -1,16 +1,33 @@
 import { getActiveJudgment, listActiveNotifyJudgments } from "../judge/store";
 import { logEvent } from "../log";
-import { listPendingNotifications, withdrawNotification } from "../outbox/outbox";
+import { findNotified } from "../memory/history";
+import { hasNotification, listPendingNotifications, withdrawNotification } from "../outbox/outbox";
 import type { PatrolStep } from "../patrol/run";
 import { readReminderConfig } from "./config";
 import { dueInboxStep, enqueueDue, hasDueEvent } from "./deliver";
+import { queueReminder } from "./handler";
 import { planReminder } from "./time";
 import {
   type ReminderPayload,
   readReminderOutboxKey,
   readReminderPayload,
   reminderKey,
+  reminderOutboxKey,
 } from "./types";
+
+/**
+ * 時刻を過ぎた判定に、送る通知が 1 件も無いか。
+ * `reminder.due` は処理済みなのに、いまの版の通知の行が無く、同じ内容の通知（送れた・送信中・
+ * 送信待ち）も無い状態。版だけが変わって通知を貯めなかった（already_notified）あとで、前の版の通知が
+ * 送り直しの上限で `failed` になると、こうなる。受信箱は同じ出来事を二度と入れないので、ここで拾う。
+ * ふだんは、いまの版の行か、同じ内容の通知があるので、索引を 1〜2 回読んで終わる（書かない）。
+ */
+function notificationLost(sql: SqlStorage, payload: ReminderPayload): boolean {
+  const key = reminderOutboxKey(payload);
+  if (hasNotification(sql, key)) return false;
+  const subject = { eventId: payload.eventId, startsAt: payload.startsAt, timing: payload.timing };
+  return findNotified(sql, subject, key) === undefined;
+}
 
 /**
  * 1 回の突き合わせで見る判定の上限。開始の早い順に読むので、超えた分は遠い予定。
@@ -85,7 +102,14 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
         judgments.length >= limit ? (judgments.at(-1)?.startsAt ?? Infinity) : Infinity;
 
       const desired = new Map<string, ReminderPayload>();
-      const counts = { due: 0, scheduled: 0, cancelled: 0, unscheduled: 0, withdrawn: 0 };
+      const counts = {
+        due: 0,
+        requeued: 0,
+        scheduled: 0,
+        cancelled: 0,
+        unscheduled: 0,
+        withdrawn: 0,
+      };
       counts.withdrawn = withdrawStale(sql, nowMs);
       for (const judgment of judgments) {
         if (judgment.timing === null) continue;
@@ -106,6 +130,11 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
         } else if (!hasDueEvent(sql, payload)) {
           enqueueDue(context.storage, payload);
           counts.due += 1;
+        } else if (notificationLost(sql, payload)) {
+          // いまの版で貯め直す。確かめてから貯めるまで await は無いので、並行に動いても 1 件。
+          // 貯めた行が失敗で終われば、いまの版の行が残るので、繰り返さない。
+          queueReminder(context.storage, payload);
+          counts.requeued += 1;
         }
       }
 

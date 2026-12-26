@@ -43,16 +43,29 @@ export const migration: Migration = {
       ALTER TABLE outbox ADD COLUMN timing TEXT
         CHECK (timing IS NULL OR timing IN ('evening_before', 'one_hour_before'))
     `);
-    // 'reminder:' は 9 文字。JSON として読めて、形が合う行だけを埋める（合わない行は NULL のまま）。
-    sql.exec(`
-      UPDATE outbox
-      SET event_id = json_extract(substr(dedupe_key, 10), '$[0]'),
-          timing = json_extract(substr(dedupe_key, 10), '$[2]')
-      WHERE substr(dedupe_key, 1, 10) = 'reminder:['
-        AND json_valid(substr(dedupe_key, 10))
-        AND json_type(substr(dedupe_key, 10), '$[0]') = 'text'
-        AND json_extract(substr(dedupe_key, 10), '$[2]') IN ('evening_before', 'one_hour_before')
-    `);
+    // 既存の行を埋める。SQL の json_* は、条件の評価順によって壊れた JSON でエラーになりうるので、
+    // ここで 1 行ずつ読んで確かめる（マイグレーションが落ちると、Agent が起きない）。
+    // 形が合わない行は NULL のまま。
+    const PREFIX = "reminder:";
+    const rows = sql
+      .exec<{ id: number; dedupe_key: string }>(
+        "SELECT id, dedupe_key FROM outbox WHERE substr(dedupe_key, 1, 9) = ?",
+        PREFIX,
+      )
+      .toArray();
+    for (const row of rows) {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.dedupe_key.slice(PREFIX.length));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(value) || value.length !== 3) continue;
+      const [eventId, , timing] = value as unknown[];
+      if (typeof eventId !== "string" || eventId === "") continue;
+      if (timing !== "evening_before" && timing !== "one_hour_before") continue;
+      sql.exec("UPDATE outbox SET event_id = ?, timing = ? WHERE id = ?", eventId, timing, row.id);
+    }
     sql.exec(`
       CREATE INDEX outbox_subject ON outbox (event_id, event_starts_at, timing)
       WHERE event_id IS NOT NULL

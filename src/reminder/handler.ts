@@ -4,7 +4,7 @@ import { getActiveJudgment } from "../judge/store";
 import { logEvent } from "../log";
 import { findNotified } from "../memory/history";
 import { enqueueNotification, relinkNotificationProposal } from "../outbox/outbox";
-import { readReminderPayload, reminderOutboxKey } from "./types";
+import { type ReminderPayload, readReminderPayload, reminderOutboxKey } from "./types";
 
 /** 出来事の中身が、決まった形でない。本文は持たない。 */
 export class ReminderPayloadError extends Error {
@@ -33,8 +33,15 @@ export class ReminderPayloadError extends Error {
 export const handleReminderDue: InboxHandler = (event, context) => {
   const payload = readReminderPayload(event.payload);
   if (payload === null) throw new ReminderPayloadError();
+  queueReminder(context.storage, payload);
+};
 
-  const { storage } = context;
+/**
+ * 通知 1 件を、確かめてから送信箱に貯める（handleReminderDue の中身）。
+ * 突き合わせ（src/reminder/step.ts）も、抑止したあとで前の版の通知が届かずに終わった予定を
+ * 貯め直すために、直に呼ぶ。await は無く、何回呼んでも通知は 1 件。
+ */
+export function queueReminder(storage: DurableObjectStorage, payload: ReminderPayload): void {
   const now = new Date();
   const judgment = getActiveJudgment(storage.sql, payload.eventId);
   if (
@@ -91,4 +98,4 @@ export const handleReminderDue: InboxHandler = (event, context) => {
     timing: payload.timing,
     buttons: proposalId !== undefined,
   });
-};
+}

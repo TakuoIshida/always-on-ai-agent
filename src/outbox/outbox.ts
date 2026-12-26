@@ -89,6 +89,11 @@ export function enqueueNotification(
   return { id: existing.id, created: false };
 }
 
+/** このキーの通知が、すでに送信箱にあるか（状態によらない）。書き込まない。 */
+export function hasNotification(sql: SqlStorage, dedupeKey: string): boolean {
+  return sql.exec("SELECT 1 FROM outbox WHERE dedupe_key = ?", dedupeKey).toArray().length > 0;
+}
+
 /** 送信待ちの通知（始まるのが早い順）。貯めた側が、古くなった通知を取り下げるために読む。 */
 export function listPendingNotifications(
   sql: SqlStorage,

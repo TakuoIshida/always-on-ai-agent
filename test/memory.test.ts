@@ -703,6 +703,121 @@ describe("同じ内容を繰り返し通知しない（版だけが変わった�
     });
   });
 
+  it("抑止したあとで前の版の通知が失敗で終わったら、いまの版で貯め直し、復旧後に 1 件だけ届く", async () => {
+    // 18:30。翌日 10:00 開始、前日の夕方（18:00）に知らせる予定。ntfy は失敗し続けている。
+    const now = jst("2027-05-10T18:30:00");
+    const log = await start("memory-repeat-failed-after", now);
+    let ntfyOk = false;
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () =>
+        ntfyOk ? new Response('{"id":"x"}', { status: 200 }) : new Response("x", { status: 500 }),
+      );
+    await inAgent("memory-repeat-failed-after", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = jst("2027-05-11T10:00:00");
+      const v1 = notify(storage, { eventId: "evt-a", startsAt, timing: "evening_before" });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      storage.sql.exec("UPDATE outbox SET attempts = 7");
+
+      // 版だけが変わる。この巡回で、v2 は抑止され、v1 は 8 回目も失敗して failed になる。
+      const v2 = notify(storage, {
+        eventId: "evt-a",
+        startsAt,
+        timing: "evening_before",
+        version: V2,
+        seq: 2,
+      });
+      await reminderAndOutbox(storage, scheduler);
+      expect(outboxRows(storage).map((row) => [row.status, row.dedupe_key])).toEqual([
+        ["failed", reminderOutboxKey(v1)],
+      ]);
+      expect(
+        storage.sql
+          .exec("SELECT status FROM inbox_events WHERE type = ? ORDER BY id", REMINDER_DUE)
+          .toArray(),
+      ).toEqual([{ status: "done" }, { status: "done" }]);
+      const failedCalls = fetchMock.mock.calls.length;
+
+      // ntfy が直る。次の巡回が、いまの版で貯め直して送る。
+      ntfyOk = true;
+      for (let round = 1; round <= 6; round += 1) {
+        vi.setSystemTime(now + round * 15 * MINUTE);
+        await Promise.all([
+          createReminderStep().run(contextFor(storage, scheduler)),
+          createReminderStep().run(contextFor(storage, scheduler)),
+        ]);
+        await outboxStep.run(contextFor(storage));
+      }
+      expect(fetchMock.mock.calls.length - failedCalls).toBe(1);
+      expect(outboxRows(storage).map((row) => [row.status, row.dedupe_key])).toEqual([
+        ["failed", reminderOutboxKey(v1)],
+        ["sent", reminderOutboxKey(v2)],
+      ]);
+      // 受信箱の出来事は増えない。
+      expect(
+        storage.sql
+          .exec("SELECT count(*) AS n FROM inbox_events WHERE type = ?", REMINDER_DUE)
+          .one(),
+      ).toEqual({ n: 2 });
+    });
+    const requeued = logLines(log)
+      .filter((line) => line.includes('"event":"reminder_sync"'))
+      .map((line) => (JSON.parse(line) as { requeued: number }).requeued);
+    expect(requeued.reduce((sum, n) => sum + n, 0)).toBe(1);
+  });
+
+  it("貯め直した通知も失敗で終わったら、それ以上は繰り返さない。予定が始まったあとは貯め直さない", async () => {
+    const now = jst("2027-05-10T18:30:00");
+    await start("memory-repeat-failed-bounded", now);
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () => new Response("x", { status: 500 }),
+    );
+    await inAgent("memory-repeat-failed-bounded", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = jst("2027-05-10T20:00:00");
+      // 予定 A: v1 が failed、v2 は抑止済み → 貯め直す → それも failed にする。
+      notify(storage, { eventId: "evt-a", startsAt, timing: "evening_before" });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      notify(storage, {
+        eventId: "evt-a",
+        startsAt,
+        timing: "evening_before",
+        version: V2,
+        seq: 2,
+      });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      storage.sql.exec("UPDATE outbox SET status = 'failed'");
+      await createReminderStep().run(contextFor(storage, scheduler));
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["failed", "pending"]);
+      storage.sql.exec("UPDATE outbox SET status = 'failed'");
+
+      const count = countRows(storage);
+      await createReminderStep().run(contextFor(storage, scheduler));
+      await createReminderStep().run(contextFor(storage, scheduler));
+      expect(count().written).toBe(0);
+      vi.mocked(storage.sql.exec).mockRestore();
+      expect(outboxRows(storage)).toHaveLength(2);
+
+      // 予定 B: v1 が failed、v2 は抑止済み。貯め直す前に予定が始まった。
+      const startsB = jst("2027-05-10T19:00:00");
+      notify(storage, { eventId: "evt-b", startsAt: startsB, timing: "evening_before" });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      notify(storage, {
+        eventId: "evt-b",
+        startsAt: startsB,
+        timing: "evening_before",
+        version: V2,
+        seq: 2,
+      });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      storage.sql.exec("UPDATE outbox SET status = 'failed' WHERE event_id = 'evt-b'");
+      vi.setSystemTime(startsB);
+      await createReminderStep().run(contextFor(storage, scheduler));
+      expect(outboxRows(storage).filter((row) => row.event_id === "evt-b")).toHaveLength(1);
+    });
+  });
+
   it("通知したあとに消えて、同じ ID で戻った予定（版が進み、開始時刻は同じ）には、もう通知しない", async () => {
     await start("memory-repeat-returned-sent");
     const fetchMock = ntfyMock();
@@ -1108,6 +1223,8 @@ describe("マイグレーション 0008", () => {
       insert("reminder:こわれた", "sent");
       insert('reminder:["evt-c","v","いつか"]', "sent");
       insert('reminder:[1,"v","one_hour_before"]', "sent");
+      insert("reminder:[", "sent");
+      insert('reminder:{"a":1}', "sent");
 
       m0008.up(sql);
 
@@ -1115,6 +1232,8 @@ describe("マイグレーション 0008", () => {
         { event_id: 'evt-"a"', timing: "one_hour_before" },
         { event_id: 'evt-"a"', timing: "one_hour_before" },
         { event_id: "evt-b", timing: "evening_before" },
+        { event_id: null, timing: null },
+        { event_id: null, timing: null },
         { event_id: null, timing: null },
         { event_id: null, timing: null },
         { event_id: null, timing: null },
