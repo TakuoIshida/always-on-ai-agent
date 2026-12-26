@@ -24,6 +24,7 @@ src/
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
   outbox/               送信箱。通知を貯めてから ntfy に送る
+  calendar/             Google カレンダーの巡回（変化だけを受信箱に入れる）。docs/google-calendar.md
   admin/                管理用の受け口の認証（ADMIN_TOKEN）と一覧
   runlog/               実行の記録（巡回・LLM の呼び出し）、停止スイッチ、集計
 test/                   Workers の実行環境で動くテスト
@@ -56,6 +57,7 @@ pnpm install
 
 - `pnpm typecheck` は、先に `wrangler types` で `worker-configuration.d.ts`（`Env` の型）を作る。`wrangler.jsonc` を変えたら流し直す。
 - `pnpm deploy` は pnpm 自身のコマンドなので、デプロイは `pnpm run deploy` と書く。
+- テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*` と `OPENROUTER_API_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
 
 ## 定期実行
 
@@ -162,6 +164,15 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 { "event": "outbox", "id": 1, "status": "pending", "error": "http_5xx", "attempts": 1 }
 ```
 
+## Google カレンダー
+
+巡回のたびに、読み取り権限でカレンダーを読み、追加・変更・削除された予定だけを受信箱に入れる（種類 `calendar.event_changed`）。変化が無ければ何も入れない。
+
+- 取るのも保存するのも、予定の ID・予定名・日時・更新日時だけ。本文・参加者・場所は取得しない。
+- Secrets（`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REFRESH_TOKEN`）が揃うまで、Google を呼ばない。
+- カレンダーの ID と先読みの日数は `wrangler.jsonc` の `vars`（`CALENDAR_*`）で変える。
+- 最初の同意の手順、出来事の形、差分の取り方、失敗の記録は [docs/google-calendar.md](docs/google-calendar.md)。
+
 ## 実行の記録と停止（管理用の受け口）
 
 Agent の SQLite は `wrangler d1` で見られない。中身は、認証付きの受け口から見る。
@@ -265,6 +276,8 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）と `ADMIN_TOKEN`（管理用の受け口。無ければ `/admin/*` をすべて拒む）。
 
 通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
+
+Google カレンダーの巡回は `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`・`GOOGLE_REFRESH_TOKEN` を使う（揃うまで Google を呼ばない）。
 
 ## デプロイ
 

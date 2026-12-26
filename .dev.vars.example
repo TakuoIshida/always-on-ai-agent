@@ -9,5 +9,10 @@ OPENROUTER_API_KEY=
 # 空なら通知を送らず、送信箱に貯めたままにする。
 NTFY_TOPIC=
 
+# Google カレンダーの巡回（src/calendar/）。3 つ揃うまで Google を呼ばない。取り方は docs/google-calendar.md。
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_REFRESH_TOKEN=
+
 # 管理用の受け口（/admin/*）のトークン（src/admin/）。空なら管理用の受け口をすべて拒む。
 ADMIN_TOKEN=
