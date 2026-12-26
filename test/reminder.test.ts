@@ -4,7 +4,14 @@ import { createProposal, invalidateProposalsForEvent } from "../src/approval/pro
 import { inboxHandlers } from "../src/inbox/handlers";
 import { cancelJudgment, saveJudgment } from "../src/judge/store";
 import type { Timing } from "../src/judge/types";
+import { enqueueEvent } from "../src/inbox/store";
+import {
+  enqueueNotification,
+  listPendingNotifications,
+  withdrawNotification,
+} from "../src/outbox/outbox";
 import { outboxStep } from "../src/outbox/step";
+import { isQuietHours } from "../src/outbox/time";
 import type { PatrolContext } from "../src/patrol/run";
 import { patrolSteps } from "../src/patrol/steps";
 import {
@@ -18,6 +25,7 @@ import {
   ReminderPayloadError,
   type ReminderScheduler,
   readReminderConfig,
+  reminderKey,
   reminderOutboxKey,
   reminderStep,
   reminderTime,
@@ -42,6 +50,15 @@ const timedAt = (startText: string, timing: Timing) => ({
   startsAt: jst(startText),
   allDay: false,
 });
+
+/** 「1 時間前」の予定の、通知の時刻。 */
+const hourBeforeAt = (startText: string, hour = 18) =>
+  reminderTime(timedAt(startText, "one_hour_before"), hour);
+
+/** 予約の書き換えの失敗。 */
+const boom = async () => {
+  throw new TypeError("架空の失敗");
+};
 
 describe("通知の時刻（reminderTime）", () => {
   it("1 時間前: 予定の開始の 1 時間前", () => {
@@ -71,6 +88,24 @@ describe("通知の時刻（reminderTime）", () => {
     expect(reminderTime(timedAt("2027-04-01T09:00:00", "evening_before"), 18)).toBe(
       jst("2027-03-31T18:00:00"),
     );
+  });
+
+  it("1 時間前が夜間（22:00〜7:00）に当たるときは、その夜間の直前の夕方に繰り上げる", () => {
+    // 境界: 通知の時刻が 21:59 / 22:00 / 6:59 / 7:00。
+    expect(hourBeforeAt("2027-03-12T22:59:00")).toBe(jst("2027-03-12T21:59:00"));
+    expect(hourBeforeAt("2027-03-12T23:00:00")).toBe(jst("2027-03-12T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T07:59:00")).toBe(jst("2027-03-11T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T08:00:00")).toBe(jst("2027-03-12T07:00:00"));
+    // 夜間の中。
+    expect(hourBeforeAt("2027-03-12T23:30:00")).toBe(jst("2027-03-12T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T00:30:00")).toBe(jst("2027-03-11T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T01:00:00")).toBe(jst("2027-03-11T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T06:00:00")).toBe(jst("2027-03-11T18:00:00"));
+    expect(hourBeforeAt("2027-03-12T07:30:00", 20)).toBe(jst("2027-03-11T20:00:00"));
+    // 境界は送信箱と同じ。繰り上げない時刻は、送信箱が送る時間帯にある。
+    for (const startText of ["2027-03-12T22:59:00", "2027-03-12T08:00:00"]) {
+      expect(isQuietHours(new Date(hourBeforeAt(startText)))).toBe(false);
+    }
   });
 
   it("終日の予定は、どちらの timing でも前日の夕方", () => {
@@ -117,6 +152,10 @@ describe("判定の扱い（planReminder）", () => {
     const now = jst("2027-03-10T12:00:00");
     expect(planReminder(evening, now, null)).toEqual({ kind: "none", reason: "no_evening_hour" });
     expect(planReminder({ ...hourBefore, allDay: true }, now, null).kind).toBe("none");
+    // 1 時間前が夜間に当たる予定も、夕方の時刻が要る。
+    expect(
+      planReminder({ ...hourBefore, startsAt: jst("2027-03-12T07:30:00") }, now, null),
+    ).toEqual({ kind: "none", reason: "no_evening_hour" });
     expect(planReminder(hourBefore, now, null)).toEqual({
       kind: "schedule",
       at: jst("2027-03-12T14:00:00"),
@@ -287,6 +326,20 @@ function dueEvents(storage: DurableObjectStorage): string[] {
     )
     .toArray()
     .map((row) => row.status);
+}
+
+/** これ以降に SQL が書いた行数を数える（索引の分も含む）。 */
+function countWrites(storage: DurableObjectStorage): () => number {
+  const sql = storage.sql;
+  const original = sql.exec.bind(sql);
+  let rows = 0;
+  vi.spyOn(sql, "exec").mockImplementation(((query: string, ...bindings: unknown[]) => {
+    const cursor = original(query, ...bindings);
+    const all = cursor.toArray();
+    rows += cursor.rowsWritten;
+    return Object.assign(cursor, { toArray: () => all, one: () => all[0] });
+  }) as typeof sql.exec);
+  return () => rows;
 }
 
 function ntfyMock() {
@@ -487,7 +540,7 @@ describe("突き合わせ（reminderStep）", () => {
   });
 
   it("通知の時刻を過ぎた判定は、同じ巡回で送信箱に貯める。次の巡回では増えない", async () => {
-    await start("reminder-sync-due");
+    const log = await start("reminder-sync-due");
     await inAgent("reminder-sync-due", async (storage) => {
       // 1 時間前（11:30）を過ぎている。前日の夕方（9 日 18:00）も過ぎている。
       const soon = notify(storage, {
@@ -515,13 +568,94 @@ describe("突き合わせ（reminderStep）", () => {
       expect(fake.payloads()).toEqual([]);
       expect(dueEvents(storage)).toEqual(["done", "done"]);
 
+      // 通知済みで開始前の予定があるあいだ、変化の無い巡回は何も書かない。
       vi.setSystemTime(NOON + 15 * MINUTE);
+      log.mockClear();
+      const written = countWrites(storage);
       await reminderStep.run(contextFor(storage, fake.scheduler));
       await reminderStep.run(contextFor(storage));
 
+      expect(written()).toBe(0);
+      expect(logLines(log)).toEqual([]);
       expect(outboxRows(storage)).toHaveLength(2);
       expect(dueEvents(storage)).toEqual(["done", "done"]);
-      expect(fake.calls.set).toBe(0);
+      expect(fake.calls).toEqual({ set: 0, cancel: 1 });
+    });
+  });
+
+  it("予約の書き換えが失敗しても、時刻を過ぎた分は同じ巡回で送信箱に貯まる", async () => {
+    await start("reminder-sync-broken");
+    await inAgent("reminder-sync-broken", async (storage) => {
+      const due = notify(storage, { eventId: "evt-due", startsAt: NOON + 30 * MINUTE });
+      notify(storage, { eventId: "evt-later", startsAt: jst("2027-03-12T15:00:00") });
+
+      // 作成が失敗する場合と、取り消しが失敗する場合。
+      const cannotSet = { ...fakeScheduler().scheduler, set: boom };
+      await expect(reminderStep.run(contextFor(storage, cannotSet))).rejects.toThrow(TypeError);
+      expect(outboxRows(storage).map((row) => [row.dedupe_key, row.status])).toEqual([
+        [reminderOutboxKey(due), "pending"],
+      ]);
+      expect(dueEvents(storage)).toEqual(["done"]);
+
+      const second = notify(storage, { eventId: "evt-due-2", startsAt: NOON + 40 * MINUTE });
+      const cannotCancel = { ...fakeScheduler([{ broken: true }]).scheduler, cancel: boom };
+      await expect(reminderStep.run(contextFor(storage, cannotCancel))).rejects.toThrow(TypeError);
+      expect(outboxRows(storage).map((row) => row.dedupe_key)).toEqual([
+        reminderOutboxKey(due),
+        reminderOutboxKey(second),
+      ]);
+    });
+  });
+
+  it("未処理のまま残った reminder.due は、新しく入れた分が無くても処理する", async () => {
+    await start("reminder-sync-leftover");
+    await inAgent("reminder-sync-leftover", async (storage) => {
+      const due = notify(storage, { eventId: "evt-due", startsAt: NOON + 30 * MINUTE });
+      // 前の回が受信箱に入れたあと、処理の前に止まった状態。
+      enqueueEvent(storage, { type: REMINDER_DUE, dedupeKey: reminderKey(due), payload: due });
+      expect(dueEvents(storage)).toEqual(["pending"]);
+
+      await reminderStep.run(contextFor(storage, fakeScheduler().scheduler));
+
+      expect(dueEvents(storage)).toEqual(["done"]);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["pending"]);
+    });
+  });
+
+  it("取り下げるのは送信待ちだけ。送信中・送信済みの通知は変えない", async () => {
+    await start("reminder-withdraw-status");
+    await inAgent("reminder-withdraw-status", (storage) => {
+      const ids = ["pending", "sending", "sent", "failed"].map((status) => {
+        const { id } = enqueueNotification(
+          storage,
+          {
+            dedupeKey: `kakuu:${status}`,
+            eventStartsAt: new Date(NOON + HOUR),
+            kind: "preparation_reminder",
+          },
+          new Date(),
+        );
+        storage.sql.exec("UPDATE outbox SET status = ? WHERE id = ?", status, id);
+        return id;
+      });
+      expect(listPendingNotifications(storage.sql)).toEqual([
+        { id: ids[0], dedupeKey: "kakuu:pending" },
+      ]);
+
+      expect(ids.map((id) => withdrawNotification(storage.sql, id, Date.now()))).toEqual([
+        true,
+        false,
+        false,
+        false,
+      ]);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual([
+        "expired",
+        "sending",
+        "sent",
+        "failed",
+      ]);
+      // 2 回目は何も変えない。
+      expect(withdrawNotification(storage.sql, ids[0] ?? 0, Date.now())).toBe(false);
     });
   });
 
@@ -751,8 +885,9 @@ describe("予約の callback（onReminderDue）", () => {
     const fetchMock = ntfyMock();
     await inAgent("reminder-due-night", async (storage) => {
       const startsAt = jst("2027-03-11T07:30:00");
+      // 繰り上げた夕方をすでに過ぎていて、夜のうちに時刻が来た場合（古い予約・遅れた判定）。
       const payload = notify(storage, { eventId: "evt-a", startsAt });
-      vi.setSystemTime(payload.at + 1000); // 6:30
+      vi.setSystemTime(jst("2027-03-11T06:30:01"));
 
       await onReminderDue(contextFor(storage), payload);
       expect(fetchMock).not.toHaveBeenCalled();

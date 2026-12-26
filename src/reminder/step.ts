@@ -49,7 +49,8 @@ function withdrawStale(sql: SqlStorage, nowMs: number): number {
  * 1. 有効な「知らせる」の判定（まだ始まっていない予定だけ）から、あるべき予約を決める。
  * 2. 通知の時刻を過ぎた判定は、受信箱に `reminder.due` を入れ、その場で処理する
  *    （送信は、同じ巡回の送信箱）。判定が遅れた・callback が動かなかった・停止していた、を拾う。
- *    すでに受信箱にある分は入れない（通知は 1 件）。
+ *    すでに受信箱にある分は入れない（通知は 1 件）。未処理のまま残った分も、ここで処理する。
+ *    3・4 より先に行う（予約の書き換えが失敗しても、通知は遅らせない）。
  * 3. あるべき予約に無い予約（予定の変更・削除・「黙る」・時刻の変更・重複）を取り消す。
  * 4. 予約の無い判定を予約する。
  * 5. 送信箱で送信待ちのまま、判定が変わった通知を取り下げる。
@@ -70,7 +71,7 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
       const config = readReminderConfig(context.env);
       const eveningHour = config.kind === "ok" ? config.eveningHour : null;
 
-      // 予約の一覧だけが await。このあと、予約を書き換えるまでは同期で進める。
+      // 予約の一覧を先に読む。このあと、時刻を過ぎた分を受信箱に入れるまでは同期で進める。
       const existing = context.reminders ? await context.reminders.list() : null;
       // 巡回の開始時刻でなく、ここが動く時点の実時刻で見る（前段の判定が長引きうる）。
       const nowMs = Date.now();
@@ -104,6 +105,11 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
         }
       }
 
+      // 時刻を過ぎた分を、送信箱（次の step）の前に処理する。予約の書き換えより先に流す
+      // （書き換えが失敗しても、通知は遅らせない）。前の回に処理されずに残った reminder.due も、
+      // ここで拾う。読むのは未処理・処理中の索引だけで、無ければ何も書かない。
+      await dueInboxStep.run(context);
+
       if (context.reminders && existing) {
         const kept = new Set<string>();
         for (const schedule of existing) {
@@ -124,9 +130,6 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
           counts.scheduled += 1;
         }
       }
-
-      // 時刻を過ぎた分を、送信箱（次の step）の前に処理する。
-      if (counts.due > 0) await dueInboxStep.run(context);
 
       const changed = Object.values(counts).some((count) => count > 0);
       if (changed || config.kind !== "ok") {
