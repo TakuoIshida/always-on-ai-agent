@@ -47,9 +47,26 @@ Worker は同意の画面も受け口も持たない。手元でリフレッシ�
    pnpm exec wrangler secret put GOOGLE_REFRESH_TOKEN
    ```
 
-- スコープ: 予定の一覧が受け付けるスコープのうち、指定の 2 つでは `calendar.events.readonly`（すべてのカレンダーの予定を見る）が `calendar.readonly`（カレンダーの一覧・設定も読める）より狭い。さらに狭い `calendar.events.owned.readonly`（自分が持つカレンダーの予定だけ）も受け付けるが、試していない。
+- スコープ: 予定の一覧が受け付けるスコープのうち、指定の 2 つでは `calendar.events.readonly`（すべてのカレンダーの予定を見る）が `calendar.readonly`（カレンダーの一覧・設定も読める）より狭い。`calendar.events.readonly` を使う。`calendar.events.owned.readonly`（自分が持つカレンダーの予定だけ）は、さらに狭い候補。実接続では未確認。
 - 手元用の OAuth は PKCE を勧めている。上の手順は 1 回きりの手作業なので付けていない。
 - リフレッシュトークンは、取り消し・6 か月の未使用・同じクライアントで 100 個を超える発行、でも失効する（OAuth）。
+
+### リフレッシュトークンが失効したとき
+
+- 公開ステータスが Testing のままなら、同意から 7 日で失効する。
+- ログの見え方: 巡回のたびに次の行が出て、巡回の記録（`GET /admin/status` の `patrols.failures`）に `calendar` / `CalendarTokenError` が積まれる。受信箱と通知は動き続けるが、予定の変化は入らなくなる。
+
+  ```json
+  {
+    "event": "calendar",
+    "status": "token_failed",
+    "reason": "invalid_grant",
+    "retryable": false,
+    "httpStatus": 400
+  }
+  ```
+
+- 取り直す: 上の手順 4〜6 をやり直し、`pnpm exec wrangler secret put GOOGLE_REFRESH_TOKEN` で入れ直す（クライアント ID と秘密はそのまま）。次の巡回から戻る。止まっていた間の変化は、控えとの差分として次の巡回でまとめて入る（その間に終わった予定は入らない）。
 
 ## 設定
 

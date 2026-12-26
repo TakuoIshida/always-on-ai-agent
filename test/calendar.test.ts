@@ -1,6 +1,4 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
-import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import {
@@ -20,9 +18,14 @@ import { CalendarStepError } from "../src/calendar/step";
 import { type SyncInput, applyCalendarSync } from "../src/calendar/sync";
 import { dateOnlyToMs } from "../src/calendar/time";
 import type { CalendarEvent } from "../src/calendar/types";
+import { migrations } from "../src/db/migrations";
 import { migration as m0005 } from "../src/db/migrations/0005_calendar";
+import { inboxHandlers } from "../src/inbox/handlers";
+import { patrolSteps } from "../src/patrol/steps";
+import { runRecordedPatrol } from "../src/runlog/patrol";
 import { enqueueEvent } from "../src/inbox/store";
 import { type PatrolContext, type PatrolStep, runPatrol } from "../src/patrol/run";
+import { inAgent } from "./runlog-helpers";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -136,22 +139,12 @@ function withSecrets(overrides: Record<string, string | undefined> = {}): Env {
   } as Env;
 }
 
-/**
- * テストごとに別の Agent（別の SQLite）を使う。
- * 0005 が一覧（src/db/migrations/index.ts）に入る前でも後でも動くよう、表が無いときだけ up を流す。
- */
-async function withCalendar<T>(
+/** テストごとに別の Agent（別の SQLite）を使う。表は起動時のマイグレーションが作る。 */
+function withCalendar<T>(
   name: string,
-  callback: (storage: DurableObjectStorage) => T | Promise<T>,
+  callback: (storage: DurableObjectStorage, instance: AlwaysOnAgent) => T | Promise<T>,
 ): Promise<T> {
-  const stub = await getAgentByName(env.AlwaysOnAgent, `calendar-${name}`);
-  return runInDurableObject(stub, (_instance: AlwaysOnAgent, state) => {
-    const exists = state.storage.sql
-      .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calendar_events'")
-      .toArray();
-    if (exists.length === 0) m0005.up(state.storage.sql);
-    return callback(state.storage);
-  });
+  return inAgent(`calendar-${name}`, callback);
 }
 
 function context(storage: DurableObjectStorage, now: Date = NOW, e: Env = withSecrets()) {
@@ -1150,6 +1143,102 @@ describe("マイグレーション 0005", () => {
         "updated_at",
       ]);
       expect(columns(storage, "calendar_sync_state")).toEqual(["calendar_id", "last_started_ms"]);
+    });
+  });
+});
+
+describe("配線した状態（Agent の巡回）", () => {
+  type RunRow = { outcome: string | null; steps: string | null };
+  const runs = (storage: DurableObjectStorage) =>
+    storage.sql
+      .exec<RunRow>("SELECT outcome, steps FROM patrol_runs ORDER BY id")
+      .toArray()
+      .map((row) => ({ outcome: row.outcome, steps: JSON.parse(row.steps ?? "[]") as unknown }));
+
+  it("0005 が一覧に入り、calendarStep が受信箱の前で呼ばれる", () => {
+    expect(migrations.at(-1)).toBe(m0005);
+    expect(patrolSteps.map((step) => step.name)).toEqual(["calendar", "inbox", "outbox"]);
+    expect(Object.keys(inboxHandlers)).not.toContain(CALENDAR_EVENT_CHANGED);
+  });
+
+  it("Secrets の無い既定の状態では、Agent の巡回は Google を呼ばずに飛ばす", async () => {
+    await withCalendar("wired-default", async (storage, agent) => {
+      const logs = captureLogs();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      await agent.patrol();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(logs.events("calendar")).toEqual([
+        { event: "calendar", status: "skipped", reason: "no_credentials" },
+      ]);
+      expect(runs(storage).at(-1)).toMatchObject({
+        outcome: "ok",
+        steps: [{ step: "calendar", status: "ok" }, { step: "inbox" }, { step: "outbox" }],
+      });
+    });
+  });
+
+  it("巡回 1 回で変化が受信箱に入り、ハンドラが無いので未処理のまま残る", async () => {
+    await withCalendar("wired-patrol", async (storage) => {
+      captureLogs();
+      const google = mockGoogle({ list: () => page([DENTIST, TRIP]) });
+
+      // Agent の patrol() と同じ枠・同じ step の一覧。Secrets だけを env に足す。
+      await runRecordedPatrol(context(storage), patrolSteps);
+
+      expect(google.requests.map((entry) => entry.url.host)).toEqual([
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+      ]);
+      expect(inbox(storage).map((row) => [row.type, row.payload.eventId, row.status])).toEqual([
+        [CALENDAR_EVENT_CHANGED, "evt-dentist", "pending"],
+        [CALENDAR_EVENT_CHANGED, "evt-trip", "pending"],
+      ]);
+      expect(runs(storage)).toMatchObject([
+        {
+          outcome: "ok",
+          steps: [
+            { step: "calendar", status: "ok" },
+            { step: "inbox", status: "ok" },
+            { step: "outbox", status: "ok" },
+          ],
+        },
+      ]);
+    });
+  });
+
+  it("失敗は例外の種類（CalendarTokenError）で記録に残り、ほかの step は動く", async () => {
+    await withCalendar("wired-fail", async (storage) => {
+      captureLogs();
+      mockGoogle({ token: () => json({ error: "invalid_grant" }, 400), list: () => page([]) });
+
+      await runRecordedPatrol(context(storage), patrolSteps);
+
+      expect(runs(storage)).toMatchObject([
+        {
+          outcome: "failed",
+          steps: [
+            { step: "calendar", status: "failed", error: "CalendarTokenError" },
+            { step: "inbox", status: "ok" },
+            { step: "outbox", status: "ok" },
+          ],
+        },
+      ]);
+    });
+  });
+
+  it("停止中は、カレンダーの step が呼ばれない", async () => {
+    await withCalendar("wired-paused", async (storage, agent) => {
+      captureLogs();
+      const google = mockGoogle({ list: () => page([DENTIST]) });
+      agent.adminSetPaused(true);
+
+      await runRecordedPatrol(context(storage), patrolSteps);
+
+      expect(google.requests).toHaveLength(0);
+      expect(inbox(storage)).toEqual([]);
+      expect(runs(storage)).toMatchObject([{ outcome: "paused", steps: [] }]);
     });
   });
 });

@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
+import { calendarStep } from "../src/calendar";
 import worker from "../src/index";
 import { inboxStep } from "../src/inbox/step";
 import { outboxStep } from "../src/outbox/step";
@@ -50,7 +51,9 @@ function runRows(): Promise<RunRow[]> {
 describe("配線した状態（Worker の入口から）", () => {
   it("巡回 1 回が 1 行として残り、/admin/status の成功率に出る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    expect(patrolSteps).toEqual([inboxStep, outboxStep]);
+    expect(patrolSteps).toEqual([calendarStep, inboxStep, outboxStep]);
+    // Google の Secrets は無い。カレンダーの step は Google を呼ばずに飛ばす。
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     await patrolOnce();
 
@@ -60,9 +63,13 @@ describe("配線した状態（Worker の入口から）", () => {
     expect(rows[0]!.finished_at).not.toBeNull();
     // main の step（受信箱・送信箱）を、そのまま包んで動かせている。
     expect(JSON.parse(rows[0]!.steps!)).toMatchObject([
+      { step: "calendar", status: "ok" },
       { step: "inbox", status: "ok" },
       { step: "outbox", status: "ok" },
     ]);
+    expect(fetchSpy.mock.calls.map((args) => new Request(args[0]).url)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("google")]),
+    );
 
     const report = await status();
     expect(report.pause.paused).toBe(false);
@@ -73,6 +80,7 @@ describe("配線した状態（Worker の入口から）", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const inbox = vi.spyOn(inboxStep, "run");
     const outbox = vi.spyOn(outboxStep, "run");
+    const calendar = vi.spyOn(calendarStep, "run");
 
     const paused = await call("POST", "/admin/pause");
     expect(paused.status).toBe(200);
@@ -81,6 +89,7 @@ describe("配線した状態（Worker の入口から）", () => {
     await patrolOnce();
     expect(inbox).not.toHaveBeenCalled();
     expect(outbox).not.toHaveBeenCalled();
+    expect(calendar).not.toHaveBeenCalled();
     expect((await runRows()).map((row) => row.outcome)).toEqual(["ok", "paused"]);
 
     const whilePaused = await status();
@@ -94,6 +103,7 @@ describe("配線した状態（Worker の入口から）", () => {
     await patrolOnce();
     expect(inbox).toHaveBeenCalledTimes(1);
     expect(outbox).toHaveBeenCalledTimes(1);
+    expect(calendar).toHaveBeenCalledTimes(1);
     expect((await runRows()).map((row) => row.outcome)).toEqual(["ok", "paused", "ok"]);
 
     const after = await status();
