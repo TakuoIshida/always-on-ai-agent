@@ -2,6 +2,9 @@ import type { Migration } from "../migrate";
 import { migration as m0001 } from "./0001_init";
 import { migration as m0002 } from "./0002_inbox";
 import { migration as m0003 } from "./0003_outbox";
+import { migration as m0004 } from "./0004_runlog";
+import { migration as m0005 } from "./0005_calendar";
+import { migration as m0006 } from "./0006_approval";
 
 /** 番号順。追加するときは、ファイルを 1 つ作り、ここに 1 行足す。 */
-export const migrations: readonly Migration[] = [m0001, m0002, m0003];
+export const migrations: readonly Migration[] = [m0001, m0002, m0003, m0004, m0005, m0006];

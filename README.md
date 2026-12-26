@@ -8,7 +8,7 @@ Cloudflare Agents SDK の Agent 1 個（Durable Object）が常駐し、15 分�
 
 ```
 src/
-  index.ts              Worker の入口。GET /health で Agent を起こす
+  index.ts              Worker の入口。GET /health（固定の応答）、管理用の受け口（/admin/*）、承認の受け口（/approval/*）
   agent.ts              Agent のクラス（薄く保つ。機能は src/<機能>/ に置く）
   log.ts                構造化ログ（JSON 1 行）
   db/
@@ -24,6 +24,9 @@ src/
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
   outbox/               送信箱。通知を貯めてから ntfy に送る
+  calendar/             Google カレンダーの巡回（変化だけを受信箱に入れる）。docs/google-calendar.md
+  admin/                管理用の受け口の認証（ADMIN_TOKEN）と一覧
+  runlog/               実行の記録（巡回・LLM の呼び出し）、停止スイッチ、集計
   approval/             承認。提案・署名付き URL・承認 / 却下の受け口・準備タスクの登録
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
@@ -55,6 +58,7 @@ pnpm install
 
 - `pnpm typecheck` は、先に `wrangler types` で `worker-configuration.d.ts`（`Env` の型）を作る。`wrangler.jsonc` を変えたら流し直す。
 - `pnpm deploy` は pnpm 自身のコマンドなので、デプロイは `pnpm run deploy` と書く。
+- テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*`・`OPENROUTER_API_KEY`・`APPROVAL_SIGNING_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
 
 ## 定期実行
 
@@ -161,11 +165,96 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 { "event": "outbox", "id": 1, "status": "pending", "error": "http_5xx", "attempts": 1 }
 ```
 
+## Google カレンダー
+
+巡回のたびに、読み取り権限でカレンダーを読み、追加・変更・削除された予定だけを受信箱に入れる（種類 `calendar.event_changed`）。変化が無ければ何も入れない。
+
+- 取るのも保存するのも、予定の ID・予定名・日時・更新日時だけ。本文・参加者・場所は取得しない。
+- Secrets（`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REFRESH_TOKEN`）が揃うまで、Google を呼ばない。
+- カレンダーの ID と先読みの日数は `wrangler.jsonc` の `vars`（`CALENDAR_*`）で変える。
+- 最初の同意の手順、出来事の形、差分の取り方、失敗の記録は [docs/google-calendar.md](docs/google-calendar.md)。
+
+## 実行の記録と停止（管理用の受け口）
+
+Agent の SQLite は `wrangler d1` で見られない。中身は、認証付きの受け口から見る。
+
+| 受け口               | 動き                                                                |
+| -------------------- | ------------------------------------------------------------------- |
+| `GET /health`        | 認証なし。Durable Object を呼ばず、`{"ok":true}` だけを返す         |
+| `POST /admin/wake`   | Agent を起こす（デプロイ直後に 1 回。マイグレーションと巡回の予約） |
+| `GET /admin/status`  | 直近 7 日の成功率・いちばん長い空白時間・停止中かどうか・LLM の集計 |
+| `POST /admin/pause`  | 巡回・LLM・通知をすべて止める                                       |
+| `POST /admin/resume` | 再開する                                                            |
+
+```sh
+# トークンは環境変数から渡す（値を履歴やファイルに書かない）。
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/status
+curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/pause
+```
+
+### 認証
+
+- Secret `ADMIN_TOKEN` を `Authorization: Bearer …` で受け取る。値は `openssl rand -hex 32` などで作る。
+- 比較は、両方を SHA-256 にしてから `crypto.subtle.timingSafeEqual` で行う（時間が一定）。
+- `ADMIN_TOKEN` が未設定・空のときは、`/admin/*` をすべて拒む。
+- 失敗の応答は、理由（未設定・ヘッダなし・値の違い・パスが無い）によらず同じ 401。
+- 認証は Worker の入口で行う。失敗した要求は Durable Object を呼ばない（Durable Object のリクエスト枠 10 万/日を使わせない）。Workers のリクエスト枠（10 万/日）は、認証の前に 1 回分使う。
+
+### 巡回の記録（`patrol_runs`）
+
+- 巡回 1 回につき 1 行。開始で入れ、終了で結果（`ok` / `failed` / `paused`）と step ごとの成否を書く。
+- エラーは例外の種類だけ（識別子の形でなければ `Error`）。本文は残さない。
+- 終了が書かれないまま 15 分（アラームの実時間の上限）を過ぎた行は、「途中で落ちた」（`aborted`）と数える。
+- 並行する 2 本の巡回は、それぞれ別の行になる。
+- 30 日より前の行は、巡回のたびに消す（`src/runlog/config.ts` の `retentionMs`）。
+
+### 停止スイッチ
+
+- 状態は Agent の SQLite（`control_state`）に持つ。再起動しても保たれ、デプロイし直さずに切り替えられる。
+- 停止中の巡回は step を 1 つも呼ばない。受信箱・送信箱・カレンダー・LLM はすべて step から呼ばれるので、これで止まる。巡回の途中で停止されたら、残りの step を呼ばない。
+- 停止中も巡回の行は `paused` として残る（空白時間と区別するため）。成功率には数えない。
+- 停止と再開は `control_events` とログ（`"event":"control"`）に残る。同じ状態への要求は何も書かない。
+- 巡回の外から動く処理は、外へ何かする前に `isPaused(sql)`（`src/runlog/control.ts`）を確かめる。承認の受け口は外へ何もせず、返答を受信箱に入れるだけなので、停止中も受け付ける（下の「承認」）。
+
+### `GET /admin/status` の読み方
+
+- `patrols.successRate`: `ok ÷（ok + failed + aborted）`。停止中と実行中は数えない。
+- `patrols.longestGap`: 巡回の開始と開始の間でいちばん長い空白。期間の両端（期間の始まり→最初の巡回、最後の巡回→いま）も数える。止まったままなら伸び続ける。
+- 期間は直近 7 日。記録を始めて 7 日たっていない間は、最初の記録から数える（`patrols.window`）。
+- 返すのは数・時刻・step の名前・例外の種類・モデル ID だけ。予定名・payload・トークンは含めない。
+
+### LLM の呼び出しの記録（`llm_calls`）
+
+`generateJson` の結果を、呼んだ側が 1 行で残す（判定の Issue で呼ぶ）。
+
+```ts
+const result = await generateJson(env, request);
+recordLlmCalls(storage.sql, result.attempts, Date.now());
+```
+
+- 提供元 1 つを 1 回試すごとに 1 行（提供元・モデル・失敗の種類・所要時間）。プロンプトと応答は残さない。
+- 集計は日本時間の 1 日ごと・提供元ごと（回数・成功・失敗・失敗の種類）。キーが無く送らなかった分（`not_configured`）は `notSent` に分け、回数に数えない。
+- 使用量は実測ではなく「送った回数 × 1 回あたりの見積もり」。失敗した呼び出しも数える（多めに見る）。
+  - Workers AI: 入力 2,000・出力 300 トークンと仮定。Gemma 4 26B は 100 万トークンあたり入力 9,091・出力 27,273 Neurons（[Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/)、2026-12-27 に確認）。2,000 × 9,091 ÷ 100 万 + 300 × 27,273 ÷ 100 万 ≒ 26.4 Neurons/回。無料枠 1 万 Neurons/日で約 379 回。
+  - OpenRouter: 1 回 = 1 リクエスト。無料枠 50 回/日。
+  - モデルを変えたら `src/runlog/config.ts` の単価を足す。単価を知らないモデルは見積もりを出さない（`null`）。
+- Workers AI の枠は 00:00 UTC（日本時間 9:00）に戻る。集計は日本時間の 1 日なので、境目が 9 時間ずれる。
+
+### 書き込みの行数（概算）
+
+無料枠は 10 万行/日。1 文あたりの行数は手元の実測（索引と `AUTOINCREMENT` の分を含む。削除は実測 1 行を多めに 2 行と見る）。
+
+| 書き込み                                     | 行数/回 | 回数/日         | 行/日 |
+| -------------------------------------------- | ------- | --------------- | ----- |
+| 巡回の記録（開始 3・終了 1・古い行の削除 2） | 6       | 96              | 576   |
+| LLM の呼び出し（記録 3・古い行の削除 2）     | 5       | 429（379 + 50） | 2,145 |
+| 停止・再開                                   | 4       | 数回            | 数十  |
+
+合計は約 2,800 行/日（枠の約 3 %）。保存する行は、巡回 2,880 行と LLM 最大 12,870 行（30 日分）まで。
+
 ## 承認（`src/approval/`）
 
 準備タスクの提案を作り、通知のボタンから承認 / 却下を受け取り、承認されたら準備タスクを Agent の SQLite に登録する。
-
-> **未配線。** マイグレーション 0006 は、0005 が main に入るまで一覧に登録していない。受信箱の処理の登録、入口の経路、巡回の送信箱へのボタンの組み込みも、そのときに足す。
 
 呼び出し側が使う関数:
 
@@ -192,6 +281,8 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 | 返答         | 受け口は受信箱に `approval.responded`（`dedupeKey` は提案の ID）を入れるだけ。登録は次の巡回（最長 15 分後）の処理 |
 | 1 件だけ     | 最初の返答だけが有効。2 回目の承認、承認のあとの却下は何も変えない。処理をやり直しても、準備タスクは 1 件のまま    |
 | 期限・変更   | 予定の開始後と、予定が変わって無効になった提案は、受け口でも受信箱の処理でも拒む。「詳細を見る」も中身を出さない   |
+
+停止スイッチとの関係: 停止中も、受け口は返答を受け付けて受信箱に入れる（押した操作を失わないため。外へは何も送らない）。「詳細を見る」も見られる。準備タスクの登録と通知は巡回の step なので、停止中は止まる。登録は再開後の巡回で行い、そのときに期限と無効を確かめる（再開までに予定が始まっていたら登録しない）。
 
 状態（`proposals.status`）: `pending`（返答待ち）→ `approved` / `rejected` / `invalidated`（予定が変わった）/ `expired`（予定が始まった）。
 
@@ -233,9 +324,11 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - ローカル: `.dev.vars.example` を `.dev.vars` にコピーして値を入れる（`.dev.vars` は `.gitignore` 済み）。
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
-いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
+いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）と `ADMIN_TOKEN`（管理用の受け口。無ければ `/admin/*` をすべて拒む）。
 
 通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
+
+Google カレンダーの巡回は `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`・`GOOGLE_REFRESH_TOKEN` を使う（揃うまで Google を呼ばない）。
 
 承認には `APPROVAL_SIGNING_KEY`（署名の鍵。無ければ通知にボタンを付けず、承認の受け口はすべて拒む）を使う。
 
@@ -245,7 +338,13 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 2. `pnpm check` と `pnpm deploy:dry-run` が通ることを確かめる。
 3. Secrets を登録する（上の「Secrets」）。
 4. `pnpm run deploy`
-5. `curl https://<デプロイ先>/health` を 1 回呼ぶ。Agent が起動し、マイグレーションと巡回の予約が行われる。以降はアラームで 15 分ごとに起きる。
+5. Agent を 1 回起こす。マイグレーションと巡回の予約が行われ、以降はアラームで 15 分ごとに起きる。
+
+   ```sh
+   # ADMIN_TOKEN は、手順 3 で登録した値を環境変数に入れておく。
+   curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/wake
+   ```
+
 6. `pnpm exec wrangler tail` か、ダッシュボードの Workers Logs で `"event":"patrol"` の行を確かめる。
 
-`GET /health` は認証なしで Agent を起こす。返すのは `{"ok":true}` だけ。
+`GET /health` は認証なしで `{"ok":true}` だけを返す。Agent（Durable Object）は起こさない。公開 URL を叩かれ続けても、Durable Object のリクエスト枠を使わない。
