@@ -55,13 +55,15 @@ function parseSuggestions(json: string): string[] {
 /**
  * 提案を作る。同じ予定の同じ版には 1 件だけ（重複して呼ばれたら、何も足さずに既存の ID を返す）。
  * 新しく作ったときは、同じ予定のほかの返答待ちの提案を無効にする（古い版の提案を実行させない）。
- * ID は乱数（UUID）。
+ * 予定が変わって新しい版の提案を作る流れでは、これだけを呼べばよい
+ * （先に invalidateProposalsForEvent を呼ぶ必要は無い）。
+ * ID は乱数（UUID）。status は返した提案のいまの状態（既存の提案は、返答待ちとは限らない）。
  */
 export function createProposal(
   storage: DurableObjectStorage,
   input: NewProposal,
   now: Date = new Date(),
-): { id: string; created: boolean } {
+): { id: string; created: boolean; status: ProposalStatus } {
   const startsAt = input.startsAt.getTime();
   const endsAt = input.endsAt.getTime();
   if (Number.isNaN(startsAt) || Number.isNaN(endsAt)) {
@@ -99,13 +101,13 @@ export function createProposal(
       .toArray()[0];
     if (!inserted) {
       const existing = storage.sql
-        .exec<{ id: string }>(
-          "SELECT id FROM proposals WHERE event_id = ? AND event_version = ?",
+        .exec<{ id: string; status: ProposalStatus }>(
+          "SELECT id, status FROM proposals WHERE event_id = ? AND event_version = ?",
           input.eventId,
           input.eventVersion,
         )
         .one();
-      return { id: existing.id, created: false };
+      return { id: existing.id, created: false, status: existing.status };
     }
     const superseded = storage.sql
       .exec(
@@ -118,26 +120,32 @@ export function createProposal(
       )
       .toArray().length;
     logEvent("approval_proposal", { proposalId: inserted.id, result: "created", superseded });
-    return { id: inserted.id, created: true };
+    return { id: inserted.id, created: true, status: "pending" };
   });
 }
 
 /**
- * 予定が変わった・消えたときに呼ぶ。その予定の、まだ返答の無い提案を無効にする。
+ * 予定が消えた・準備が要らなくなったときに呼ぶ。その予定の、まだ返答の無い提案を無効にする。
  * 無効にした件数を返す。承認・却下が済んだ提案は変えない。
+ *
+ * exceptVersion を渡すと、その版の提案は残す。「無効にする → 同じ版の提案を作る」の順で呼ぶ処理が
+ * 途中で落ちてやり直されても、作ったばかりの今の版の提案を無効にしないため。
  */
 export function invalidateProposalsForEvent(
   storage: DurableObjectStorage,
   eventId: string,
   now: Date = new Date(),
+  options: { exceptVersion?: string } = {},
 ): number {
+  const except = options.exceptVersion;
   const rows = storage.sql
     .exec<{ id: string }>(
       `UPDATE proposals SET status = 'invalidated', updated_at = ?
-       WHERE event_id = ? AND status = 'pending'
+       WHERE event_id = ? AND status = 'pending'${except === undefined ? "" : " AND event_version <> ?"}
        RETURNING id`,
       now.getTime(),
       eventId,
+      ...(except === undefined ? [] : [except]),
     )
     .toArray();
   for (const row of rows)

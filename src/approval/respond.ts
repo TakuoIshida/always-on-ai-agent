@@ -106,6 +106,8 @@ export function applyResponse(
       );
       return "rejected";
     }
+    // 返答待ちの確認と同じトランザクションなので、ふつうは衝突しない。ON CONFLICT は二重の守り:
+    // 準備タスクがあるのに提案が返答待ちの状態（手での修正など）でも、例外にせず 1 件のままにする。
     sql.exec(
       `INSERT INTO prep_tasks (proposal_id, event_id, items, registered_at)
        VALUES (?, ?, ?, ?)

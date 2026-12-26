@@ -165,16 +165,17 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 
 準備タスクの提案を作り、通知のボタンから承認 / 却下を受け取り、承認されたら準備タスクを Agent の SQLite に登録する。
 
-> **未配線。** マイグレーション 0006 は、0004・0005 が main に入るまで一覧に登録していない。受信箱の処理の登録、入口の経路、巡回の送信箱へのボタンの組み込みも、そのときに足す。
+> **未配線。** マイグレーション 0006 は、0005 が main に入るまで一覧に登録していない。受信箱の処理の登録、入口の経路、巡回の送信箱へのボタンの組み込みも、そのときに足す。
 
 呼び出し側が使う関数:
 
-| 関数                                                     | 役目                                                                                               |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `createProposal(storage, input, now)`                    | 提案を作る。同じ予定の同じ版（`updated`）には 1 件だけ。作ると、同じ予定の古い返答待ちの提案は無効 |
-| `invalidateProposalsForEvent(storage, eventId, now)`     | 予定の変更・削除で呼ぶ。その予定の返答待ちの提案を無効にする                                       |
-| `enqueueNotification(storage, { ..., proposalId }, now)` | 提案の ID を渡すと、送るときに「詳細を見る」「承認」「却下」のボタンを付ける                       |
+| 関数                                                                    | 役目                                                                                                                                                     |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createProposal(storage, input, now)`                                   | 提案を作る。同じ予定の同じ版（`updated`）には 1 件だけ。作ると、同じ予定の古い返答待ちの提案は無効。戻り値の `status` で、返した提案が返答待ちかが分かる |
+| `invalidateProposalsForEvent(storage, eventId, now, { exceptVersion })` | 予定の削除や「準備は要らない」の判定で呼ぶ。その予定の返答待ちの提案を無効にする。`exceptVersion` の版は残す                                             |
+| `enqueueNotification(storage, { ..., proposalId }, now)`                | 提案の ID を渡すと、送るときに「詳細を見る」「承認」「却下」のボタンを付ける                                                                             |
 
+- 予定が変わって新しい版の提案を作る流れでは、`createProposal` だけを呼ぶ（古い版は `createProposal` が無効にする）。先に `invalidateProposalsForEvent` を呼ぶなら、`exceptVersion` に今の版を渡す。渡さないと、処理のやり直しで今の版の提案まで無効になる。
 - 提案 1 件 = 準備タスク 1 件（中身は案の配列）。提案の ID は乱数（UUID）。
 - ボタンの URL は `/approval/<提案の ID>/<操作>?exp=<期限>&sig=<署名>`。送る直前に作り、SQLite に置かない。
 - 署名は HMAC-SHA-256。対象は提案の ID・操作（`view` / `approve` / `reject`）・期限（予定の開始時刻）。別の提案・別の操作・別の期限には使い回せない。
@@ -200,7 +201,11 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 - `PUBLIC_BASE_URL`（`wrangler.jsonc` の `vars`）: この Worker の公開 URL の土台。https だけ。空ならボタンを付けない。
 - 鍵を替えると、送信済みの通知のボタンは使えなくなる。
 
-ログは提案の ID・操作・結果の種類だけ。予定名・案・署名・要求の URL は出さない。
+ログ:
+
+- 自分で出すログは、提案の ID・操作・結果の種類だけ。予定名・案・署名・鍵・要求の URL は出さない。
+- 要求ごとのログ（Workers Logs の invocation log）とトレースには、Cloudflare が要求の URL を残す。署名と期限はクエリにあるので、`wrangler.jsonc` の `observability.redact_query_string: true` でクエリ文字列を消す。**この設定を外さない。** 実際のログで消えていることは、デプロイ後に人が確かめる。
+- パス（`/approval/<提案の ID>/<操作>`）は残る。提案の ID だけでは、署名が無いので何もできない。
 
 ```json
 { "event": "approval", "proposalId": "…", "action": "approve", "result": "registered" }

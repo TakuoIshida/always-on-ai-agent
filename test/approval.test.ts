@@ -240,7 +240,8 @@ describe("提案を作る・無効にする", () => {
       const second = createProposal(storage, newProposal({ title: "別の名前" }), NOW);
       expect(first.created).toBe(true);
       expect(first.id).toMatch(/^[0-9a-f-]{36}$/);
-      expect(second).toEqual({ id: first.id, created: false });
+      expect(first.status).toBe("pending");
+      expect(second).toEqual({ id: first.id, created: false, status: "pending" });
 
       const stored = getProposal(storage.sql, first.id);
       expect(stored).toMatchObject({
@@ -319,6 +320,38 @@ function sentBody(fetchMock: ReturnType<typeof ntfyMock>, index = 0): Record<str
   const init = fetchMock.mock.calls[index]?.[1];
   return JSON.parse(String(init?.body)) as Record<string, unknown>;
 }
+
+describe("同じ版の処理し直し", () => {
+  it("今の版を除いて無効にすれば、やり直しても今の版の提案は返答待ちのまま", async () => {
+    await withApproval("approval-except-version", (storage) => {
+      const v1 = "2026-01-09T00:00:00.000Z";
+      const v2 = "2026-01-09T12:00:00.000Z";
+      const old = createProposal(storage, newProposal({ eventVersion: v1 }), NOW);
+
+      // 予定が変わった: 無効にする → 新しい版を作る。そのあとで落ちて、はじめからやり直す。
+      const options = { exceptVersion: v2 };
+      expect(invalidateProposalsForEvent(storage, "kakuu-event-1", NOW, options)).toBe(1);
+      const next = createProposal(storage, newProposal({ eventVersion: v2 }), NOW);
+      expect(invalidateProposalsForEvent(storage, "kakuu-event-1", NOW, options)).toBe(0);
+      const again = createProposal(storage, newProposal({ eventVersion: v2 }), NOW);
+
+      expect(again).toEqual({ id: next.id, created: false, status: "pending" });
+      expect(getProposal(storage.sql, old.id)?.status).toBe("invalidated");
+    });
+  });
+
+  it("既存の提案が返答待ちでないことは、戻り値で分かる", async () => {
+    await withApproval("approval-create-status", (storage) => {
+      const first = createProposal(storage, newProposal(), NOW);
+      invalidateProposalsForEvent(storage, "kakuu-event-1", NOW);
+      expect(createProposal(storage, newProposal(), NOW)).toEqual({
+        id: first.id,
+        created: false,
+        status: "invalidated",
+      });
+    });
+  });
+});
 
 describe("通知のボタン（完了条件 1）", () => {
   it("提案の ID がある通知に、公式ドキュメントの形で 3 つのボタンを付ける", async () => {
@@ -533,6 +566,15 @@ describe("詳細を見る（完了条件 2）", () => {
     });
   });
 
+  it("署名の期限が今の開始時刻と違えば、中身を出さない", async () => {
+    await withApproval("approval-view-exp-mismatch", (storage) => {
+      const { id } = createProposal(storage, newProposal(), NOW);
+      expect(viewProposal(storage, id, STARTS.getTime(), NOW)).not.toBeNull();
+      expect(viewProposal(storage, id, STARTS.getTime() + 60_000, NOW)).toBeNull();
+      expect(viewProposal(storage, id, STARTS.getTime() - 60_000, NOW)).toBeNull();
+    });
+  });
+
   it("日時の表示", () => {
     expect(escapeHtml(`&<>"'`)).toBe("&amp;&lt;&gt;&quot;&#39;");
     expect(
@@ -674,6 +716,22 @@ describe("承認・却下（完了条件 3・6）", () => {
       expect(applyResponse(storage, { proposalId: id, action: "reject" }, NOW)).toBe(
         "already_responded",
       );
+      expect(taskRows(storage)).toHaveLength(1);
+      expect(getProposal(storage.sql, id)?.status).toBe("approved");
+    });
+  });
+
+  it("準備タスクが既にあるのに提案が返答待ちでも、例外にせず 1 件のまま", async () => {
+    await withApproval("approval-task-conflict", (storage) => {
+      const { id } = createProposal(storage, newProposal(), NOW);
+      storage.sql.exec(
+        "INSERT INTO prep_tasks (proposal_id, event_id, items, registered_at) VALUES (?, ?, ?, ?)",
+        id,
+        "kakuu-event-1",
+        "[]",
+        NOW.getTime(),
+      );
+      expect(applyResponse(storage, { proposalId: id, action: "approve" }, NOW)).toBe("registered");
       expect(taskRows(storage)).toHaveLength(1);
       expect(getProposal(storage.sql, id)?.status).toBe("approved");
     });

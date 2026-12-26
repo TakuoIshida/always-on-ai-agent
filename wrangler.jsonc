@@ -11,7 +11,9 @@
   // これは Durable Object のクラスの登録。テーブルの更新は src/db/migrations/ で行う。
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AlwaysOnAgent"] }],
   // console.log の構造化ログを Workers Logs に残す。
-  "observability": { "enabled": true },
+  // 承認のボタンの URL はクエリに署名と期限を持つ（src/approval/）。要求ごとのログとトレースに
+  // 残さないよう、クエリ文字列を消す（redact_query_string）。要求ごとのログ自体は止めない。
+  "observability": { "enabled": true, "redact_query_string": true },
   // LLM（src/llm/）。Workers AI は無料枠の 1 万 Neurons/日 だけを使う。
   "ai": { "binding": "AI" },
   "vars": {
