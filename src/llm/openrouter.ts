@@ -1,5 +1,5 @@
 import { toMessages } from "./messages";
-import type { LlmFailureKind, LlmPrompt, ProviderOutcome } from "./types";
+import type { LlmFailureKind, LlmOptions, LlmPrompt, ProviderOutcome } from "./types";
 import { readChatContent } from "./workers-ai";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -27,6 +27,7 @@ export async function callOpenRouter(
   model: string,
   prompt: LlmPrompt,
   signal: AbortSignal,
+  options: LlmOptions = {},
 ): Promise<ProviderOutcome> {
   let response: Response;
   let body: unknown;
@@ -39,6 +40,7 @@ export async function callOpenRouter(
         messages: toMessages(prompt),
         response_format: { type: "json_object" },
         provider: { data_collection: "deny" },
+        ...openRouterOptions(options),
       }),
       signal,
     });
@@ -58,6 +60,21 @@ export async function callOpenRouter(
     return { ok: false, failure: failureForStatus(error) };
   }
   return readChatContent(body);
+}
+
+/**
+ * 呼び出しごとの調整を、OpenRouter の項目名にする。
+ * - 出力の上限: `max_tokens`（思考の分も含む）
+ * - 思考: `reasoning.enabled`
+ * https://openrouter.ai/docs/api/reference/parameters
+ * https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
+ */
+function openRouterOptions(options: LlmOptions): Record<string, unknown> {
+  return {
+    ...(options.maxOutputTokens === undefined ? {} : { max_tokens: options.maxOutputTokens }),
+    ...(options.thinking === undefined ? {} : { reasoning: { enabled: options.thinking } }),
+    ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+  };
 }
 
 function errorCode(value: unknown): number | undefined {

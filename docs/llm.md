@@ -66,6 +66,33 @@ if (result.ok) {
 - `wrangler.jsonc` を変えたら `pnpm typecheck` を流し直す。
 - `ai` binding はローカルでも Cloudflare に接続する。テストは偽物の binding を渡すので、接続しない。
 
+## 呼び出しごとの調整（`options`）
+
+`generateJson(env, { prompt, validate, options })` の `options` で渡す。指定しない項目は送らない（提供元の既定のまま）。
+
+| `options`         | Workers AI                             | OpenRouter          |
+| ----------------- | -------------------------------------- | ------------------- |
+| `maxOutputTokens` | `max_completion_tokens`                | `max_tokens`        |
+| `thinking`        | `chat_template_kwargs.enable_thinking` | `reasoning.enabled` |
+| `temperature`     | `temperature`                          | `temperature`       |
+
+確かめたこと（2026-12-27。型定義と公式ドキュメント）:
+
+- Workers AI の出力の上限は `max_completion_tokens`。`max_tokens` は非推奨（[Gemma 4 26B のページ](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/)）。既定値は載っていない。
+- Gemma 4 26B と GLM-4.7-Flash は、思考（`chat_template_kwargs.enable_thinking`）が既定で有効。どちらも強さの段階（`reasoning_effort`）は無い（`wrangler types` の型定義の `@default true`）。
+- OpenRouter の `max_tokens` は、思考の分と見える出力を合わせた上限。思考を切るのは `reasoning.enabled: false` か `reasoning.effort: "none"`（[Parameters](https://openrouter.ai/docs/api/reference/parameters)、[Reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)）。
+
+判定（`src/judge/types.ts` の `judgeLlmOptions`）は、出力 300 トークン・思考なし・temperature 0 で呼ぶ。
+
+- 思考の分は出力として数えられる（出力は 100 万トークンあたり 27,273 Neurons）。思考を有効にしたまま出力を 300 に絞ると、JSON の途中で切れうる。
+- 出力 300 は、無料枠の見積もり（入力 2,000・出力 300）と同じ。準備タスクは 3 件・1 件 60 文字までなので、収まる見込み。
+
+未確認（実接続していない）:
+
+- 思考を切ったときに、応答の `content` が JSON だけになるか。思考の有無で正答率がどう変わるか（`EVAL_THINKING` で比べられる。[evals/calendar-notify/README.md](../evals/calendar-notify/README.md)）。
+- 出力 300 トークンで、実際の応答が切れないか。切れた応答は `invalid_response` になる。
+- OpenRouter の無料モデルが `reasoning.enabled: false` を受け付けるか。思考を切れないモデルは拒む、とドキュメントにある。拒まれた場合は `provider_error` になる。
+
 ## 失敗の種類と切り替え
 
 | 失敗の種類         | 起きるとき                                                               | 次の提供元に切り替える |
@@ -95,7 +122,7 @@ if (result.ok) {
 - [JSON モードのページ](https://developers.cloudflare.com/workers-ai/features/json-mode/)の対応モデルの一覧に、Gemma 4 26B は無い。
 - 一方、[Gemma 4 26B のページ](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/)と `wrangler types` の型定義では、入出力が OpenAI の chat completions と同じ形で、`response_format`（`json_object` / `json_schema`）を受け付ける。
 - そのため `json_object` を付けて送り、応答は自分で検証する。モデルが実際に JSON だけを返すかは**未確認**（実接続していない）。
-- `json_schema`（形まで縛る）は使っていない。判定の形が決まったあと（ISH-319）に足せる。
+- `json_schema`（形まで縛る）は使っていない。判定（ISH-319）は `json_object` のまま、応答を自分で検証している。モデルが `json_schema` を守るかを実接続で確かめてから足す。
 
 ## OpenRouter（`data_collection: "deny"`）
 

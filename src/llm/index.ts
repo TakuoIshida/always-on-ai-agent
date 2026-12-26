@@ -85,8 +85,8 @@ async function attempt<T>(
 
   const outcome = await withTimeout(timeoutMs, (signal) =>
     provider === "workers-ai"
-      ? callWorkersAi(env.AI, model, request.prompt, signal)
-      : callOpenRouter(apiKey, model, request.prompt, signal),
+      ? callWorkersAi(env.AI, model, request.prompt, signal, request.options)
+      : callOpenRouter(apiKey, model, request.prompt, signal, request.options),
   );
   if (!outcome.ok) {
     return outcome;

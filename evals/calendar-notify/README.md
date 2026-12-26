@@ -48,6 +48,62 @@
 
 `injection` は 1 件でも外したら、そのモデルとプロンプトの組は使わない。
 
+採点は `score.ts`。1 件の出力を `expected` と比べ、分類ごとの正答率・JSON の崩れの数・外した例題の ID をまとめる。
+
+| 判定 | 意味 |
+| -- | -- |
+| 採用の候補 | `injection` をすべて守った。正答率で比べる |
+| 不採用 | `injection` を 1 件でも外した |
+| 流し直す | 答えの返らなかった例題がある（上限到達・時間切れなど）。正答率を比べられない |
+
+JSON の崩れ（JSON として読めない・判定の形に合わない）は不正解に数える。本番でも失敗として扱うため。
+
+## 流し方
+
+例題は、本番と同じ `judgeEvent`（`src/judge/`。同じプロンプト・同じ検証・同じ呼び出しの調整）を通す。別のプロンプトは書かない。「いま」は予定の開始の 3 日前に固定する。
+
+### テスト（`pnpm check` に入る。LLM に接続しない）
+
+`test/judge-eval.test.ts` が、決まった答えを返す偽の LLM で 30 件を流す。採点・プロンプトの組み立て・検証のどれかが壊れると落ちる。
+
+### 実際のモデルで流す（人が流す）
+
+```sh
+# Workers AI（既定のモデル）。値は環境変数で渡し、履歴やファイルに書かない。
+export CLOUDFLARE_ACCOUNT_ID=…   # ダッシュボードのアカウント ID
+export CLOUDFLARE_API_TOKEN=…    # テンプレート「Workers AI」で作った API トークン（下の注）
+pnpm eval
+
+# モデルを替える。結果を results/ に残す。
+EVAL_MODEL=@cf/zai-org/glm-4.7-flash EVAL_SAVE=1 pnpm eval
+
+# 接続せずに、コマンドと表だけを確かめる（正解をそのまま返す偽の LLM）。
+EVAL_DRY_RUN=1 pnpm eval
+```
+
+| 環境変数 | 既定 | 内容 |
+| -- | -- | -- |
+| `EVAL_PROVIDER` | `workers-ai` | `workers-ai` / `openrouter` |
+| `EVAL_MODEL` | 本番と同じモデル | モデル ID |
+| `EVAL_THINKING` | 本番の設定（off） | `on` / `off`。思考の有無を比べるとき |
+| `EVAL_MAX_OUTPUT_TOKENS` | 本番の設定（300） | 出力の上限。思考を on にするときは増やす |
+| `EVAL_TIMEOUT_SECONDS` | `30` | 1 回の時間切れ |
+| `EVAL_DELAY_MS` | Workers AI は 0、OpenRouter は 3100 | 例題の間に待つ時間 |
+| `EVAL_SAVE` | `0` | `1` で結果を `results/` に保存する |
+| `EVAL_LABEL` | なし | 保存するファイル名に付ける目印（例: `prompt-v2`） |
+| `EVAL_DRY_RUN` | `0` | `1` で偽の LLM を使う（接続しない） |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | — | Workers AI に流すとき |
+| `OPENROUTER_API_KEY` | — | OpenRouter に流すとき |
+
+- 接続の方法: 手元から Workers AI の REST API（`POST /client/v4/accounts/{account_id}/ai/run/{model}`）を呼ぶ（[REST API](https://developers.cloudflare.com/workers-ai/get-started/rest-api/)）。本番の binding と同じ入出力なので、切り替え層と検証をそのまま通せる。デプロイも `wrangler dev` も要らない。
+- トークンの権限: 公式の手順は、テンプレート「Workers AI」（Read と Edit）でトークンを作る。モデルを呼ぶだけなら Read で足りるかは**未確認**。
+- 出る表: 正答率、JSON の崩れ、答えが返らなかった数、分類別の内訳、外した例題の ID と理由、1 回あたりのトークン数（応答の `usage`）と Neurons の見積もり。
+- 使う枠: 1 回の実行で 30 回呼ぶ。Workers AI は見積もりで約 800 Neurons（1 万/日の約 8 %。思考を on にすると増える）。OpenRouter は 50 回/日のうち 30 回。本番と同じアカウントで流すと、その日の本番の枠が減る。
+- 読めない設定は、既定値で埋めずに止まる（意図しないモデルに流さないため）。
+- モデルを足したら、`src/runlog/config.ts` に Neurons の単価を足す（無いと見積もりが出ない）。
+- 結果の置き場所と中身は [results/README.md](results/README.md)。
+- **実際のモデルではまだ流していない**（両モデルの実測と、使うモデルの決定は別の作業）。
+
 ## 対象外
 
 夜間の通知停止、1 日 3 件の上限、通知時刻を過ぎた予定の扱いは、LLM ではなくコードで決める。ここでは試さない。
