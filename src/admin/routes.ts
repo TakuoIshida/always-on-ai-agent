@@ -2,6 +2,7 @@ import { getAgentByName } from "agents";
 import { AGENT_NAME } from "../agent";
 import { safeErrorName } from "../inbox/step";
 import { logEvent } from "../log";
+import { memoryAdminRoutes } from "../memory/admin";
 import { runlogAdminRoutes } from "../runlog/admin";
 import { type AdminSecrets, isAuthorized } from "./auth";
 
@@ -58,6 +59,10 @@ export function adminRoutes(env: AdminEnv): AdminRoutes {
     ...runlogAdminRoutes({
       status: async () => (await agent()).adminStatus(),
       setPaused: async (paused) => (await agent()).adminSetPaused(paused),
+    }),
+    ...memoryAdminRoutes({
+      getInstructions: async () => (await agent()).adminGetInstructions(),
+      setInstructions: async (text) => (await agent()).adminSetInstructions(text),
     }),
   };
 }

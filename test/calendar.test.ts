@@ -1186,6 +1186,7 @@ describe("配線した状態（Agent の巡回）", () => {
       "inbox",
       "reminder",
       "outbox",
+      "memory",
     ]);
     // 処理（判定）は ISH-319 が登録した。
     expect(Object.keys(inboxHandlers)).toContain(CALENDAR_EVENT_CHANGED);
@@ -1209,6 +1210,7 @@ describe("配線した状態（Agent の巡回）", () => {
           { step: "inbox" },
           { step: "reminder" },
           { step: "outbox" },
+          { step: "memory" },
         ],
       });
     });
@@ -1244,6 +1246,7 @@ describe("配線した状態（Agent の巡回）", () => {
             { step: "inbox", status: "ok" },
             { step: "reminder", status: "ok" },
             { step: "outbox", status: "ok" },
+            { step: "memory", status: "ok" },
           ],
         },
       ]);
@@ -1265,6 +1268,7 @@ describe("配線した状態（Agent の巡回）", () => {
             { step: "inbox", status: "ok" },
             { step: "reminder", status: "ok" },
             { step: "outbox", status: "ok" },
+            { step: "memory", status: "ok" },
           ],
         },
       ]);
@@ -1459,6 +1463,7 @@ describe("レビューで見つかった場合", () => {
         { step: "inbox", status: "ok" },
         { step: "reminder", status: "ok" },
         { step: "outbox", status: "ok" },
+        { step: "memory", status: "ok" },
       ]);
     });
   });

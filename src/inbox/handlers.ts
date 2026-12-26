@@ -2,6 +2,7 @@ import { createProposal, invalidateProposalsForEvent } from "../approval/proposa
 import { APPROVAL_RESPONDED, handleApprovalResponded } from "../approval/respond";
 import { CALENDAR_EVENT_CHANGED } from "../calendar/types";
 import { createCalendarJudgeHandler } from "../judge/handler";
+import { readInstructions } from "../memory/instructions";
 import type { PatrolContext } from "../patrol/run";
 import { handleReminderDue } from "../reminder/handler";
 import { REMINDER_DUE } from "../reminder/types";
@@ -21,6 +22,8 @@ export const inboxHandlers: InboxHandlers = {
   [CALENDAR_EVENT_CHANGED]: createCalendarJudgeHandler({
     createProposal,
     invalidateProposals: invalidateProposalsForEvent,
+    // 自分が書いた指示（src/memory/）。判定のたびに読むので、書き換えは次の判定から反映される。
+    readInstructions: (storage) => readInstructions(storage.sql),
   }),
   [REMINDER_DUE]: handleReminderDue,
 };

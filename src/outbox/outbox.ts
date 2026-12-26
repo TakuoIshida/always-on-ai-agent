@@ -33,6 +33,11 @@ export type EnqueueInput = {
    * ボタンを付ける。無ければボタン無し。マイグレーション 0006（outbox.proposal_id）が要る。
    */
   proposalId?: string;
+  /**
+   * どの予定の・どの timing の通知か（src/memory/ の履歴と、繰り返しの抑止に使う）。
+   * 予定に結び付かない通知は渡さない。マイグレーション 0008（outbox.event_id / timing）が要る。
+   */
+  subject?: { eventId: string; timing: string };
 };
 
 /**
@@ -50,14 +55,18 @@ export function enqueueNotification(
   const startsAt = input.eventStartsAt.getTime();
   if (Number.isNaN(startsAt)) throw new RangeError("eventStartsAt が日時でない");
 
-  // 提案の ID の列は、渡されたときだけ書く（渡さない呼び出しは、いままでと同じ SQL）。
-  const withProposal = input.proposalId !== undefined;
+  // 提案の ID・予定の列は、渡されたときだけ書く（渡さない呼び出しは、いままでと同じ SQL）。
+  const extra: [column: string, value: string][] = [];
+  if (input.proposalId !== undefined) extra.push(["proposal_id", input.proposalId]);
+  if (input.subject !== undefined) {
+    extra.push(["event_id", input.subject.eventId], ["timing", input.subject.timing]);
+  }
   const inserted = storage.sql
     .exec<{ id: number }>(
-      `INSERT INTO outbox (dedupe_key, sequence_id, kind, event_starts_at, created_at, updated_at${
-        withProposal ? ", proposal_id" : ""
-      })
-       VALUES (?, ?, ?, ?, ?, ?${withProposal ? ", ?" : ""})
+      `INSERT INTO outbox (dedupe_key, sequence_id, kind, event_starts_at, created_at, updated_at${extra
+        .map(([column]) => `, ${column}`)
+        .join("")})
+       VALUES (?, ?, ?, ?, ?, ?${", ?".repeat(extra.length)})
        ON CONFLICT (dedupe_key) DO NOTHING
        RETURNING id`,
       input.dedupeKey,
@@ -66,7 +75,7 @@ export function enqueueNotification(
       startsAt,
       now.getTime(),
       now.getTime(),
-      ...(withProposal ? [input.proposalId] : []),
+      ...extra.map(([, value]) => value),
     )
     .toArray();
   const created = inserted[0];
@@ -80,15 +89,48 @@ export function enqueueNotification(
   return { id: existing.id, created: false };
 }
 
+/** このキーの通知が、すでに送信箱にあるか（状態によらない）。書き込まない。 */
+export function hasNotification(sql: SqlStorage, dedupeKey: string): boolean {
+  return sql.exec("SELECT 1 FROM outbox WHERE dedupe_key = ?", dedupeKey).toArray().length > 0;
+}
+
 /** 送信待ちの通知（始まるのが早い順）。貯めた側が、古くなった通知を取り下げるために読む。 */
-export function listPendingNotifications(sql: SqlStorage): { id: number; dedupeKey: string }[] {
+export function listPendingNotifications(
+  sql: SqlStorage,
+): { id: number; dedupeKey: string; eventStartsAt: number }[] {
   return sql
-    .exec<{ id: number; dedupe_key: string }>(
-      `SELECT id, dedupe_key FROM outbox INDEXED BY outbox_status
+    .exec<{ id: number; dedupe_key: string; event_starts_at: number }>(
+      `SELECT id, dedupe_key, event_starts_at FROM outbox INDEXED BY outbox_status
        WHERE status = 'pending' ORDER BY event_starts_at, id`,
     )
     .toArray()
-    .map((row) => ({ id: row.id, dedupeKey: row.dedupe_key }));
+    .map((row) => ({ id: row.id, dedupeKey: row.dedupe_key, eventStartsAt: row.event_starts_at }));
+}
+
+/**
+ * まだ送り終えていない通知（送信待ち・送信中）のボタンの行き先を、いまの提案に付け替える。
+ * 版だけが変わった予定は通知を作り直さないので、残した通知に新しい版の提案を持たせる
+ * （古い提案は無効になっていて、そのままだとボタンが付かない）。送信済みの通知は変えない。
+ */
+export function relinkNotificationProposal(
+  sql: SqlStorage,
+  id: number,
+  proposalId: string,
+  nowMs: number,
+): boolean {
+  return (
+    sql
+      .exec(
+        `UPDATE outbox SET proposal_id = ?, updated_at = ?
+         WHERE id = ? AND status IN ('pending', 'sending') AND proposal_id IS NOT ?
+         RETURNING id`,
+        proposalId,
+        nowMs,
+        id,
+        proposalId,
+      )
+      .toArray().length > 0
+  );
 }
 
 /**

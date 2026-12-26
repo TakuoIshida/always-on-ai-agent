@@ -356,6 +356,7 @@ describe("配線", () => {
       "inbox",
       "reminder",
       "outbox",
+      "memory",
     ]);
     expect(patrolSteps).toContain(reminderStep);
   });
@@ -639,7 +640,7 @@ describe("突き合わせ（reminderStep）", () => {
         return id;
       });
       expect(listPendingNotifications(storage.sql)).toEqual([
-        { id: ids[0], dedupeKey: "kakuu:pending" },
+        { id: ids[0], dedupeKey: "kakuu:pending", eventStartsAt: NOON + HOUR },
       ]);
 
       expect(ids.map((id) => withdrawNotification(storage.sql, id, Date.now()))).toEqual([

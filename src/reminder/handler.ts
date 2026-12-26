@@ -2,8 +2,9 @@ import { getProposal } from "../approval/proposals";
 import type { InboxHandler } from "../inbox/handlers";
 import { getActiveJudgment } from "../judge/store";
 import { logEvent } from "../log";
-import { enqueueNotification } from "../outbox/outbox";
-import { readReminderPayload, reminderOutboxKey } from "./types";
+import { findNotified } from "../memory/history";
+import { enqueueNotification, relinkNotificationProposal } from "../outbox/outbox";
+import { type ReminderPayload, readReminderPayload, reminderOutboxKey } from "./types";
 
 /** 出来事の中身が、決まった形でない。本文は持たない。 */
 export class ReminderPayloadError extends Error {
@@ -20,14 +21,27 @@ export class ReminderPayloadError extends Error {
  * 確かめに落ちたら、何も貯めずに終える（失敗にしない。やり直しても結果は同じ）。
  *
  * 送信箱の dedupeKey は予定・版・timing で決まる。やり直しても、並行に動いても、通知は 1 件。
+ *
+ * 版だけが変わった予定（同じ予定・同じ開始時刻・同じ timing）に、すでに通知がある（送れた・送信中・
+ * 送信待ち）なら、もう貯めない（src/memory/history.ts の `findNotified`）。同じ内容を繰り返し通知しない。
+ * 残した通知がまだ送り終えていなければ、ボタンの行き先だけを、いまの版の提案に付け替える。
+ * 開始時刻か timing が変わった予定は、別の内容として通知する。
+ * 確かめてから貯めるまで await は無いので、並行に動いても、この確かめをすり抜けない。
  * await は無い（読んでから貯めるまで、ほかの処理が挟まらない）。
  * ログ（`reminder`）に予定の ID は出さない。
  */
 export const handleReminderDue: InboxHandler = (event, context) => {
   const payload = readReminderPayload(event.payload);
   if (payload === null) throw new ReminderPayloadError();
+  queueReminder(context.storage, payload);
+};
 
-  const { storage } = context;
+/**
+ * 通知 1 件を、確かめてから送信箱に貯める（handleReminderDue の中身）。
+ * 突き合わせ（src/reminder/step.ts）も、抑止したあとで前の版の通知が届かずに終わった予定を
+ * 貯め直すために、直に呼ぶ。await は無く、何回呼んでも通知は 1 件。
+ */
+export function queueReminder(storage: DurableObjectStorage, payload: ReminderPayload): void {
   const now = new Date();
   const judgment = getActiveJudgment(storage.sql, payload.eventId);
   if (
@@ -49,13 +63,33 @@ export const handleReminderDue: InboxHandler = (event, context) => {
     judgment.proposalId === null ? undefined : getProposal(storage.sql, judgment.proposalId);
   const proposalId = proposal?.status === "pending" ? proposal.id : undefined;
 
+  const dedupeKey = reminderOutboxKey(payload);
+  const notified = findNotified(
+    storage.sql,
+    { eventId: payload.eventId, startsAt: judgment.startsAt, timing: payload.timing },
+    dedupeKey,
+  );
+  if (notified) {
+    const relinked =
+      proposalId !== undefined &&
+      relinkNotificationProposal(storage.sql, notified.id, proposalId, now.getTime());
+    logEvent("reminder", {
+      result: "already_notified",
+      timing: payload.timing,
+      earlier: notified.status,
+      relinked,
+    });
+    return;
+  }
+
   const { created } = enqueueNotification(
     storage,
     {
-      dedupeKey: reminderOutboxKey(payload),
+      dedupeKey,
       eventStartsAt: new Date(judgment.startsAt),
       kind: "preparation_reminder",
       ...(proposalId === undefined ? {} : { proposalId }),
+      subject: { eventId: payload.eventId, timing: payload.timing },
     },
     now,
   );
@@ -64,4 +98,4 @@ export const handleReminderDue: InboxHandler = (event, context) => {
     timing: payload.timing,
     buttons: proposalId !== undefined,
   });
-};
+}
