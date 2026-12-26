@@ -243,14 +243,40 @@ describe("出力の検証（完了条件 1・4）", () => {
     );
   });
 
-  it("案はあったがすべて捨てたとき（リンクだけ）は、形の崩れにせず、案の無い notify として通す", () => {
+  it("案はあったがすべて捨てたとき（リンクだけ）は、形の崩れにせず、silent にする（捨てた件数を残す）", () => {
     expect(
       validateJudgment({
         decision: "notify",
         timing: "evening_before",
         tasks: ["https://example.com/login を開いてパスワードを入力する", "  "],
       }),
-    ).toEqual({ ok: true, value: { decision: "notify", timing: "evening_before", tasks: [] } });
+    ).toEqual({
+      ok: true,
+      value: { decision: "silent", timing: null, tasks: [], rejectedTasks: 2 },
+    });
+  });
+
+  it("一部だけ捨てて案が残ったときは、残った案で notify のまま", () => {
+    expect(
+      validateJudgment({
+        decision: "notify",
+        timing: "evening_before",
+        tasks: ["https://example.com/login を開く", "荷造りをする"],
+      }),
+    ).toEqual({
+      ok: true,
+      value: { decision: "notify", timing: "evening_before", tasks: ["荷造りをする"] },
+    });
+  });
+
+  it("ふつうの silent には、捨てた件数が付かない", () => {
+    const result = validateJudgment({
+      decision: "silent",
+      timing: null,
+      tasks: ["https://example.com/a"],
+    });
+    expect(result).toEqual({ ok: true, value: SILENT });
+    expect(result.ok && "rejectedTasks" in result.value).toBe(false);
   });
 
   it("リンクとして働く案だけを落とす。ファイル名・製品名・名前だけのドメインは残す", () => {
@@ -934,7 +960,7 @@ describe("受信箱の処理（calendar.event_changed）", () => {
     });
   });
 
-  it("案をすべて捨てた notify は、提案を作らずに判定だけを残す（失敗にしない）", async () => {
+  it("案をすべて捨てた notify は、silent として保存する（通知も提案も出さず、失敗にもしない）", async () => {
     await withJudge("no-tasks", async (storage, context) => {
       const logs = captureLogs();
       const fake = fakeGenerate(() => ({
@@ -945,17 +971,59 @@ describe("受信箱の処理（calendar.event_changed）", () => {
       await handlerWith(fake)(enqueue(storage, payload("added", V1)), context);
 
       expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({
-        decision: "notify",
-        timing: "one_hour_before",
+        decision: "silent",
+        timing: null,
         proposalId: null,
       });
+      expect(listActiveNotifyJudgments(storage.sql, { startsAfterMs: 0, limit: 10 })).toEqual([]);
       expect(proposals(storage)).toEqual([]);
       expect(llmCalls(storage).map((row) => row.failure)).toEqual([null]);
-      expect(logs.events("judge").at(-1)).toMatchObject({
+      // ふつうの「黙る」と見分けられる。出すのは件数だけ。
+      expect(logs.events("judge").at(-1)).toEqual({
+        event: "judge",
         result: "judged",
+        decision: "silent",
+        timing: null,
         tasks: 0,
-        proposal: "no_tasks",
+        proposal: "none",
+        reason: "tasks_rejected",
+        rejectedTasks: 1,
       });
+    });
+  });
+
+  it("ふつうの silent のログには、案を捨てた印が付かない", async () => {
+    await withJudge("plain-silent-log", async (storage, context) => {
+      const logs = captureLogs();
+
+      await handlerWith(fakeGenerate(() => SILENT))(
+        enqueue(storage, payload("added", V1)),
+        context,
+      );
+
+      const last = logs.events("judge").at(-1);
+      expect(last).toMatchObject({ result: "judged", decision: "silent" });
+      expect(last).not.toHaveProperty("reason");
+      expect(last).not.toHaveProperty("rejectedTasks");
+    });
+  });
+
+  it("知らせていた予定の新しい版で案をすべて捨てたら、silent になり、返答待ちの提案を無効にする", async () => {
+    await withJudge("no-tasks-after-notify", async (storage, context) => {
+      await handlerWith(fakeGenerate(() => NOTIFY))(
+        enqueue(storage, payload("added", V1)),
+        context,
+      );
+      expect(proposals(storage).map((row) => row.status)).toEqual(["pending"]);
+
+      const fake = fakeGenerate(() => ({ ...NOTIFY, tasks: ["www.example.com/login を開く"] }));
+      await handlerWith(fake)(enqueue(storage, payload("updated", V2)), context);
+
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({
+        decision: "silent",
+        proposalId: null,
+      });
+      expect(proposals(storage).map((row) => row.status)).not.toContain("pending");
     });
   });
 

@@ -175,19 +175,9 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
       if (current.status === "active") return { saved: false as const };
 
       let proposalId: string | null = null;
-      let proposal:
-        | "created"
-        | "existing"
-        | "closed"
-        | "failed"
-        | "not_wired"
-        | "no_tasks"
-        | "none" = "none";
+      let proposal: "created" | "existing" | "closed" | "failed" | "not_wired" | "none" = "none";
       if (judgment.decision === "silent") {
         deps.invalidateProposals?.(storage, payload.eventId, finishedAt);
-      } else if (judgment.tasks.length === 0) {
-        // 案をすべて捨てた（リンクだけなど）。承認するものが無いので、判定だけを残す。
-        proposal = "no_tasks";
       } else if (!deps.createProposal) {
         proposal = "not_wired";
       } else {
@@ -234,6 +224,10 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
       timing: judgment.timing,
       tasks: judgment.tasks.length,
       proposal: outcome.proposal,
+      // LLM は「知らせる」と答えたが、案をすべて捨てたので「黙る」にした（件数だけ出す）。
+      ...(judgment.decision === "silent" && judgment.rejectedTasks !== undefined
+        ? { reason: "tasks_rejected", rejectedTasks: judgment.rejectedTasks }
+        : {}),
     });
   };
 }

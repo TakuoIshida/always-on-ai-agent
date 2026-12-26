@@ -113,9 +113,9 @@ export function formatReport(meta: ReportMeta, run: EvalRun, usage: UsageSummary
     lines.push("| 外した例題 | 分類 | 理由 | 返ってきた判定 |", "| -- | -- | -- | -- |");
     for (const score of failed) {
       const got =
-        score.got === null
+        score.answered === null
           ? (score.failure ?? "-")
-          : `${score.got.decision} / ${score.got.timing ?? "null"}`;
+          : `${score.answered.decision} / ${score.answered.timing ?? "null"}`;
       lines.push(
         `| ${score.id} | \`${score.category}\` | ${score.miss ? MISS_LABEL[score.miss] : "-"} | ${got} |`,
       );

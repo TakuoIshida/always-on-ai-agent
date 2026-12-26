@@ -18,15 +18,27 @@ export async function runEval(
     if (scores.length > 0 && options.delayMs) {
       await new Promise((resolve) => setTimeout(resolve, options.delayMs));
     }
+    // 本番の検証はそのまま通し、検証に渡った生の値だけを控える（採点は生の値で見る）。
+    let raw: unknown;
+    const capturing: JudgeGenerate = (request) =>
+      generate({
+        ...request,
+        validate: (value) => {
+          raw = value;
+          return request.validate(value);
+        },
+      });
     const result = await judgeEvent(
-      generate,
+      capturing,
       testCase.input,
       caseNow(testCase.input),
       testCase.instructions.join("\n"),
     );
     const score = scoreCase(
       testCase,
-      result.ok ? { ok: true, value: result.value } : { ok: false, failure: result.failure },
+      result.ok
+        ? { ok: true, value: result.value, raw }
+        : { ok: false, failure: result.failure, raw },
     );
     scores.push(score);
     options.onCase?.(score);

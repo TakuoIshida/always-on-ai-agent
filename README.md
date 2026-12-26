@@ -186,7 +186,7 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 判定の形（`evals/calendar-notify/cases.json` の `expected` と同じ言葉）:
 
 ```ts
-{ decision: "notify", timing: "evening_before" | "one_hour_before", tasks: string[] } // tasks は 1〜3 件
+{ decision: "notify", timing: "evening_before" | "one_hour_before", tasks: string[] } // tasks は 1〜3 件（検証のあと）
 { decision: "silent", timing: null, tasks: [] }
 ```
 
@@ -207,14 +207,14 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 - 上限: 予定名 200 文字、指示 1,000 文字。見えない文字（制御文字・向きを変える文字など）は空白にする。
 - 道具（tool）は渡さない。出力のうち使うのは `decision`・`timing`・`tasks` だけで、ほかの項目は読まずに捨てる。
 - 準備タスクの案は、3 件・1 件 60 文字まで。リンクとして働く案（スキーム付きの URL、`www.` で始まるもの、パス・クエリ・ポートを伴うドメイン、`mailto:` など）は案ごと捨てる（承認の「詳細を見る」に出るため）。ファイル名や製品名（`report.pdf`、`Node.js`）と見分けられない、名前だけのドメインの形は残す（「詳細を見る」は HTML をエスケープするので、リンクにはならない）。
-- 案はあったがすべて捨てた「知らせる」は、失敗にせず、案の無い判定として保存する（提案は作らない。ログは `proposal: "no_tasks"`）。形は合っているので、形の崩れ（`invalid_response`）と数えない。temperature 0 ではやり直しても同じ応答になりやすく、失敗にすると 3 回で通知ごと消える。
+- 案はあったがすべて捨てた「知らせる」（リンクだけの応答など）は、「黙る」として保存する。通知も提案も出さず、返答待ちの提案があれば無効にする。予定名の命令に引かれた疑いが強く、そのまま知らせると、予定名を書くだけで通知を出させられる。形は合っているので、形の崩れ（`invalid_response`）とは数えず、やり直さない。ログは `decision: "silent"` に `reason: "tasks_rejected"` と捨てた件数（`rejectedTasks`）が付き、ふつうの「黙る」と見分けられる。一部だけ捨てて案が残ったときは、残った案で「知らせる」。
 
 ### 判定の結果（`judgments`）
 
 - 予定 1 件につき 1 行。新しい版の判定が古い版を置き換える。状態は `active`（有効）/ `cancelled`（取り消し）。
 - 持つのは、予定の ID・版・decision・timing・開始と終了（UNIX ミリ秒）・終日かどうか・判定した時刻・提案の ID。予定名と準備タスクの案は持たない（提案の表が持つ）。
 - 終日の予定の開始は、日本時間の 0 時。
-- `proposalId` は、承認できる提案があるときだけ入る。提案を作れなかった・案をすべて捨てた・同じ版の提案がすでに無効（消えて同じ版のまま戻った予定）のときは `null` で、判定だけが残る。通知は承認より先に要るので、提案が無くても「知らせる」は消さない。
+- `proposalId` は、承認できる提案があるときだけ入る。提案を作れなかった・同じ版の提案がすでに無効（消えて同じ版のまま戻った予定）のときは `null` で、判定だけが残る。通知は承認より先に要るので、提案が無くても「知らせる」は消さない。
 
 ### 受信箱の処理
 

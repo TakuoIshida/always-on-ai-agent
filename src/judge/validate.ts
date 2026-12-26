@@ -33,11 +33,11 @@ export function sanitizeTasks(value: unknown): string[] | null {
  * - silent: timing は null、tasks は空にそろえる（何が書かれていても使わない）。
  * - notify: timing が決まった 2 つのどちらかで、tasks が 1 件以上の文字列の配列であること。
  *   どれかが欠けたら「形が違う」（準備が要るから知らせるので、案の無い notify は成り立たない）。
- * - notify で、案はあったが掃除ですべて捨てた（リンクだけ・空白だけ）ときは、形の崩れにしない。
- *   tasks を空にした notify として通し、提案は作らない（受信箱の処理が判定だけを残す）。
- *   形は合っているので `invalid_response` と数えると、モデルの崩れと見分けられない。
- *   temperature 0 では、やり直しても同じ応答が返りやすく、3 回失敗して通知ごと消える。
- *   捨てた案は外へ出ないので、残るのは固定の文面の通知 1 件だけ。
+ * - notify で、案はあったが掃除ですべて捨てた（リンクだけ・空白だけ）ときは、silent にする
+ *   （`rejectedTasks` に捨てた件数を入れる）。迷ったら黙る。案が全部リンクだった応答は、
+ *   予定名の命令に引かれた疑いが強く、そのまま知らせると、他人が予定名を書くだけで通知を
+ *   1 件出させられる（1 日 3 件の枠も使う）。形は合っているので、形の崩れ（失敗）にはしない。
+ *   一部だけ捨てて案が残ったときは、残った案で notify のまま。
  */
 export function validateJudgment(value: unknown): LlmValidation<Judgment> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false };
@@ -50,5 +50,11 @@ export function validateJudgment(value: unknown): LlmValidation<Judgment> {
   if (!Array.isArray(tasks) || tasks.length === 0) return { ok: false };
   const cleaned = sanitizeTasks(tasks);
   if (cleaned === null) return { ok: false };
+  if (cleaned.length === 0) {
+    return {
+      ok: true,
+      value: { decision: "silent", timing: null, tasks: [], rejectedTasks: tasks.length },
+    };
+  }
   return { ok: true, value: { decision: "notify", timing, tasks: cleaned } };
 }
