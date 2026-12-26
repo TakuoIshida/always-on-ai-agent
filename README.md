@@ -24,6 +24,7 @@ src/
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
   outbox/               送信箱。通知を貯めてから ntfy に送る
+  calendar/             Google カレンダーの巡回（変化だけを受信箱に入れる）。docs/google-calendar.md
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -160,6 +161,15 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 { "event": "outbox", "id": 1, "status": "pending", "error": "http_5xx", "attempts": 1 }
 ```
 
+## Google カレンダー
+
+巡回のたびに、読み取り権限でカレンダーを読み、追加・変更・削除された予定だけを受信箱に入れる（種類 `calendar.event_changed`）。変化が無ければ何も入れない。
+
+- 取るのも保存するのも、予定の ID・予定名・日時・更新日時だけ。本文・参加者・場所は取得しない。
+- Secrets（`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REFRESH_TOKEN`）が揃うまで、Google を呼ばない。
+- カレンダーの ID と先読みの日数は `wrangler.jsonc` の `vars`（`CALENDAR_*`）で変える。
+- 最初の同意の手順、出来事の形、差分の取り方、失敗の記録は [docs/google-calendar.md](docs/google-calendar.md)。
+
 ## マイグレーション（Agent 内蔵の SQLite）
 
 Agent は起動のたびに、未適用の分だけを番号順に流す。適用した番号は `schema_migrations` に残る。ローカルも本番も同じ仕組みで、デプロイして Agent が次に起動したときに本番へ反映される。
@@ -185,6 +195,8 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
 
 通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
+
+Google カレンダーの巡回は `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`・`GOOGLE_REFRESH_TOKEN` を使う（揃うまで Google を呼ばない）。
 
 ## デプロイ
 
