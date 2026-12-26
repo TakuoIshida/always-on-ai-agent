@@ -3,7 +3,6 @@ import { runInDurableObject } from "cloudflare:test";
 import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
-import { migration as outboxMigration } from "../src/db/migrations/0003_outbox";
 import { messageFor } from "../src/outbox/messages";
 import {
   CLAIM_STALE_MS,
@@ -17,6 +16,7 @@ import { outboxStep } from "../src/outbox/step";
 import { isQuietHours, startOfJstDay } from "../src/outbox/time";
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -49,21 +49,13 @@ function statuses(storage: DurableObjectStorage): string[] {
   return rows(storage).map((row) => row.status);
 }
 
-/**
- * 送信箱のテーブルを持つ Agent の storage で、テストを動かす。
- * 0003 は、0002（受信箱）が main に入るまで一覧（migrations/index.ts）に足せないので、
- * ここで単体で流す。
- */
+/** Agent の storage で、テストを動かす。送信箱の表は、起動時のマイグレーションが作る。 */
 async function withOutbox(
   name: string,
   run: (storage: DurableObjectStorage) => void | Promise<void>,
 ): Promise<void> {
   const stub = await getAgentByName(env.AlwaysOnAgent, name);
   await runInDurableObject(stub, async (_instance: AlwaysOnAgent, state) => {
-    const exists = state.storage.sql
-      .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox'")
-      .toArray();
-    if (exists.length === 0) outboxMigration.up(state.storage.sql);
     await run(state.storage);
   });
 }
@@ -409,10 +401,9 @@ describe("巡回の処理（outboxStep）", () => {
         .mockResolvedValue(new Response('{"id":"x"}', { status: 200 }));
       const now = jst("2026-01-10T10:00");
       enqueue(storage, "架空の予定ID-123", FAR_FUTURE, now);
-      const stepEnv = { ...env, NTFY_TOPIC: "kakuu-no-topic-0000" };
 
       expect(outboxStep.name).toBe("outbox");
-      await outboxStep.run({ env: stepEnv, storage, now });
+      await outboxStep.run({ env, storage, now });
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(statuses(storage)).toEqual(["sent"]);
@@ -430,11 +421,44 @@ describe("巡回の処理（outboxStep）", () => {
       const now = jst("2026-01-10T10:00");
       enqueue(storage, "a", FAR_FUTURE, now);
 
-      // テストの env には NTFY_TOPIC が無い。
-      await outboxStep.run({ env, storage, now });
+      const noTopicEnv = { ...env, NTFY_TOPIC: "" };
+      await outboxStep.run({ env: noTopicEnv, storage, now });
 
       expect(fetchMock).not.toHaveBeenCalled();
       expect(statuses(storage)).toEqual(["pending"]);
     });
+  });
+});
+
+describe("Agent の巡回", () => {
+  it("貯めた通知が、巡回（patrol）で ntfy に送られる", async () => {
+    const stub = await getAgentByName(env.AlwaysOnAgent, "outbox-agent-patrol");
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      // 応答は Agent（Durable Object）の中で作る。外で作った本文は、中から読めない。
+      .mockImplementation(async () => new Response('{"id":"x"}', { status: 200 }));
+    // 巡回は現在時刻で動く。通知してよい時間帯（日本時間 10:00）にする。
+    const now = jst("2026-01-10T10:00");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+
+    await runInDurableObject(stub, async (instance: AlwaysOnAgent, state) => {
+      // 表は、起動時のマイグレーション（0003）が作っている。
+      enqueue(state.storage, "架空の予定ID-456", jst("2026-01-10T11:00"), now);
+      await instance.patrol();
+      await instance.patrol();
+
+      expect(rows(state.storage)[0]).toMatchObject({ status: "sent", attempts: 1 });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe(env.NTFY_SERVER_URL);
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      topic: "kakuu-no-topic-0000",
+      ...messageFor("preparation_reminder"),
+    });
+    expect(String(init?.body)).not.toContain("架空の予定ID-456");
   });
 });

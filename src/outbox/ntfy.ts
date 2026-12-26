@@ -36,8 +36,8 @@ export function createNtfySender(config: NtfyConfig): NotificationSender {
         const timedOut = error instanceof Error && error.name === "TimeoutError";
         return { ok: false, reason: timedOut ? "timeout" : "network" };
       }
-      // 本文は使わない。接続を残さないために捨てる。
-      await response.body?.cancel();
+      // 本文は使わない。接続を残さないために捨てる。捨てるのに失敗しても、結果は変えない。
+      await response.body?.cancel().catch(() => {});
       if (response.ok) return { ok: true };
       return { ok: false, reason: response.status >= 500 ? "http_5xx" : "http_4xx" };
     },

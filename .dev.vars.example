@@ -1,6 +1,10 @@
 # ローカル実行（wrangler dev）用の Secrets。`.dev.vars` にコピーして値を入れる。
 # `.dev.vars` は .gitignore 済み。本番は `wrangler secret put <名前>` で登録する。
-# いまは Secrets を使う機能が無い。足すときは、ここに名前だけ（値は空で）書く。
+# Secrets を足すときは、ここに名前だけ（値は空で）書く。
 
-# ntfy のトピック名。知っている人は通知を読めるので、推測されにくい長い乱数にする。
+# OpenRouter のキー（src/llm/）。空なら OpenRouter を呼ばない。
+OPENROUTER_API_KEY=
+
+# ntfy のトピック名（src/outbox/）。知っている人は通知を読めるので、推測されにくい長い乱数にする。
+# 空なら通知を送らず、送信箱に貯めたままにする。
 NTFY_TOPIC=
