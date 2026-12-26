@@ -78,19 +78,22 @@ export function listRunnable(
   limit: number,
 ): InboxCandidate[] {
   if (types.length === 0) return [];
-  const placeholders = types.map(() => "?").join(", ");
-  return sql
-    .exec<InboxCandidate>(
-      `SELECT id, type FROM inbox_events
-       WHERE (status = 'pending' OR (status = 'processing' AND lease_until <= ?))
-         AND type IN (${placeholders})
-       ORDER BY id
-       LIMIT ?`,
-      nowMs,
-      ...types,
-      limit,
-    )
-    .toArray();
+  return sql.exec<InboxCandidate>(runnableQuery(types.length), nowMs, ...types, limit).toArray();
+}
+
+/**
+ * listRunnable の SQL。引数は、いまの時刻（ミリ秒）、種類（typeCount 個）、件数の上限の順。
+ * INDEXED BY で、未処理・処理中だけの索引を必ず使う。指定しないと SQLite は (type, dedupe_key) の
+ * 索引を選び、完了・失敗の行まで読む。
+ */
+export function runnableQuery(typeCount: number): string {
+  const placeholders = Array.from({ length: typeCount }, () => "?").join(", ");
+  return `SELECT id, type FROM inbox_events INDEXED BY inbox_events_open
+          WHERE status IN ('pending', 'processing')
+            AND (status = 'pending' OR lease_until <= ?)
+            AND type IN (${placeholders})
+          ORDER BY id
+          LIMIT ?`;
 }
 
 /**

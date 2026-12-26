@@ -21,6 +21,15 @@ function inFlightFor(storage: DurableObjectStorage): Set<number> {
 }
 
 /**
+ * 例外の種類だけを返す。name に本文を入れた例外でも中身が出ないよう、
+ * 識別子の形（英数字と _、64 文字まで）でなければ "Error" にする。
+ */
+export function safeErrorName(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name) ? error.name : "Error";
+}
+
+/**
  * 受信箱の未処理と、期限が過ぎた「処理中」を、古い順に 1 件ずつ処理する PatrolStep を作る。
  * 巡回が並行に 2 本走っても、出来事 1 件を処理するのは片方だけ（claimEvent）。
  * ログには ID・種類・状態・例外の種類だけを出す。
@@ -76,7 +85,7 @@ export function createInboxStep(
         try {
           await handler(event, context);
         } catch (error) {
-          errorName = error instanceof Error ? error.name : "unknown";
+          errorName = safeErrorName(error);
         } finally {
           inFlight.delete(event.id);
         }

@@ -6,7 +6,7 @@ import type { AlwaysOnAgent } from "../src/agent";
 import { type InboxConfig, inboxConfig } from "../src/inbox/config";
 import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
 import { createInboxStep } from "../src/inbox/step";
-import { claimEvent, enqueueEvent, finishEvent } from "../src/inbox/store";
+import { claimEvent, enqueueEvent, finishEvent, runnableQuery } from "../src/inbox/store";
 import type { PatrolContext } from "../src/patrol/run";
 
 afterEach(() => {
@@ -29,6 +29,13 @@ function rows(storage: DurableObjectStorage): Row[] {
       "SELECT id, type, status, attempts, lease_until, last_error FROM inbox_events ORDER BY id",
     )
     .toArray();
+}
+
+/** listRunnable の SQL が読んだ行数を測る。 */
+function measureRunnable(storage: DurableObjectStorage, types: string[]) {
+  const cursor = storage.sql.exec(runnableQuery(types.length), Date.now(), ...types, 20);
+  const found = cursor.toArray().length;
+  return { found, rowsRead: cursor.rowsRead };
 }
 
 /** テストごとに別の Agent（別の SQLite）を使う。 */
@@ -402,6 +409,68 @@ describe("受信箱の処理", () => {
         { status: "pending", attempts: 0 },
         { status: "done", attempts: 1 },
       ]);
+    });
+  });
+
+  it("完了が多数溜まっても、巡回が読む行数は増えない", async () => {
+    quiet();
+    await withInbox("rows-read", async (context) => {
+      const { storage } = context;
+      for (let index = 0; index < 500; index += 1) {
+        enqueueEvent(storage, { type: "test.note", dedupeKey: `done-${index}`, payload: null });
+      }
+      storage.sql.exec("UPDATE inbox_events SET status = 'done'");
+      storage.sql.exec("UPDATE inbox_events SET status = 'failed' WHERE id % 10 = 0");
+      const types = ["test.note", "test.other"];
+
+      const plan = storage.sql
+        .exec<{ detail: string }>(
+          `EXPLAIN QUERY PLAN ${runnableQuery(types.length)}`,
+          Date.now(),
+          ...types,
+          20,
+        )
+        .toArray()
+        .map((row) => row.detail);
+      expect(plan).toHaveLength(1);
+      expect(plan[0]).toContain("inbox_events_open");
+
+      // 未処理が無ければ、完了・失敗の 500 件を読まない（実測 1 行）。
+      const empty = measureRunnable(storage, types);
+      expect(empty.found).toBe(0);
+      expect(empty.rowsRead).toBeLessThanOrEqual(1);
+
+      // 未処理が 2 件なら、読むのはその分だけ（実測 2 行）。
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "open-1", payload: null });
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "open-2", payload: null });
+      const two = measureRunnable(storage, types);
+      expect(two.found).toBe(2);
+      expect(two.rowsRead).toBeLessThanOrEqual(2);
+
+      // 巡回 1 回でも、完了・失敗の 500 件は読まない。
+      let handled = 0;
+      await createInboxStep({ "test.note": () => void (handled += 1) }).run(context);
+      expect(handled).toBe(2);
+    });
+  });
+
+  it("例外の name が識別子の形でなければ、ログと last_error には Error とだけ出す", async () => {
+    const log = quiet();
+    await withInbox("error-name", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.broken", dedupeKey: "a", payload: null });
+      const step = createInboxStep({
+        "test.broken": () => {
+          const error = new Error("boom");
+          error.name = "架空の予定 secret-4 を含む name";
+          throw error;
+        },
+      });
+
+      await step.run(context);
+
+      expect(rows(storage)).toMatchObject([{ status: "pending", last_error: "Error" }]);
+      expect(log.mock.calls.map((call) => String(call[0])).join("\n")).not.toContain("secret");
     });
   });
 
