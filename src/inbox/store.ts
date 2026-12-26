@@ -1,0 +1,178 @@
+export type InboxStatus = "pending" | "processing" | "done" | "failed";
+
+export type NewInboxEvent = {
+  /** 出来事の種類。src/inbox/handlers.ts に登録した名前。 */
+  type: string;
+  /** 重複を除くキー。同じ type で同じキーの出来事は 1 件にまとまる。 */
+  dedupeKey: string;
+  /** JSON にできる値。予定名などが入りうるので、ログに出さない。 */
+  payload: unknown;
+};
+
+export type InboxEvent = {
+  id: number;
+  type: string;
+  dedupeKey: string;
+  payload: unknown;
+  /** 何回目の処理か（1 から）。 */
+  attempts: number;
+};
+
+export type InboxCandidate = { id: number; type: string };
+
+export type ClaimResult =
+  | { kind: "claimed"; event: InboxEvent }
+  /** 上限まで試した出来事。「失敗」にした。 */
+  | { kind: "exhausted"; attempts: number }
+  /** ほかの巡回が処理中か、すでに終わっている。 */
+  | { kind: "taken" };
+
+type EventRow = {
+  id: number;
+  type: string;
+  dedupe_key: string;
+  payload: string;
+  attempts: number;
+};
+
+/**
+ * 出来事を受信箱に入れる。同じ type と dedupeKey の出来事が既にあれば、何も足さずにその ID を返す
+ * （中身は先に入れたほうが残る）。
+ */
+export function enqueueEvent(
+  storage: DurableObjectStorage,
+  event: NewInboxEvent,
+  now: Date = new Date(),
+): { id: number; created: boolean } {
+  const at = now.toISOString();
+  const inserted = storage.sql
+    .exec<{ id: number }>(
+      `INSERT INTO inbox_events (type, dedupe_key, payload, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (type, dedupe_key) DO NOTHING
+       RETURNING id`,
+      event.type,
+      event.dedupeKey,
+      JSON.stringify(event.payload ?? null),
+      at,
+      at,
+    )
+    .toArray();
+  const created = inserted[0];
+  if (created) return { id: created.id, created: true };
+  const existing = storage.sql
+    .exec<{ id: number }>(
+      "SELECT id FROM inbox_events WHERE type = ? AND dedupe_key = ?",
+      event.type,
+      event.dedupeKey,
+    )
+    .one();
+  return { id: existing.id, created: false };
+}
+
+/** 未処理と、期限が過ぎた「処理中」を、古い順に返す。処理を登録していない種類は返さない。 */
+export function listRunnable(
+  sql: SqlStorage,
+  types: readonly string[],
+  nowMs: number,
+  limit: number,
+): InboxCandidate[] {
+  if (types.length === 0) return [];
+  const placeholders = types.map(() => "?").join(", ");
+  return sql
+    .exec<InboxCandidate>(
+      `SELECT id, type FROM inbox_events
+       WHERE (status = 'pending' OR (status = 'processing' AND lease_until <= ?))
+         AND type IN (${placeholders})
+       ORDER BY id
+       LIMIT ?`,
+      nowMs,
+      ...types,
+      limit,
+    )
+    .toArray();
+}
+
+/**
+ * 出来事を「処理中」にする。条件付きの UPDATE 1 文なので、2 つの巡回が同じ出来事を取り合っても、
+ * 取れるのは片方だけ（Durable Object の SQL は同期で、文の途中にほかの処理が挟まらない）。
+ */
+export function claimEvent(
+  sql: SqlStorage,
+  id: number,
+  nowMs: number,
+  leaseMs: number,
+  maxAttempts: number,
+): ClaimResult {
+  const at = new Date(nowMs).toISOString();
+  const claimed = sql
+    .exec<EventRow>(
+      `UPDATE inbox_events
+       SET status = 'processing', attempts = attempts + 1, lease_until = ?, updated_at = ?
+       WHERE id = ? AND attempts < ?
+         AND (status = 'pending' OR (status = 'processing' AND lease_until <= ?))
+       RETURNING id, type, dedupe_key, payload, attempts`,
+      nowMs + leaseMs,
+      at,
+      id,
+      maxAttempts,
+      nowMs,
+    )
+    .toArray()[0];
+  if (claimed) {
+    return {
+      kind: "claimed",
+      event: {
+        id: claimed.id,
+        type: claimed.type,
+        dedupeKey: claimed.dedupe_key,
+        payload: JSON.parse(claimed.payload) as unknown,
+        attempts: claimed.attempts,
+      },
+    };
+  }
+
+  // 上限まで試して、まだ終わっていない（処理中に落ち続けた）出来事は、ここで止める。
+  const exhausted = sql
+    .exec<{ attempts: number }>(
+      `UPDATE inbox_events
+       SET status = 'failed', lease_until = NULL, last_error = 'AttemptsExhausted', updated_at = ?
+       WHERE id = ? AND attempts >= ?
+         AND (status = 'pending' OR (status = 'processing' AND lease_until <= ?))
+       RETURNING attempts`,
+      at,
+      id,
+      maxAttempts,
+      nowMs,
+    )
+    .toArray()[0];
+  if (exhausted) return { kind: "exhausted", attempts: exhausted.attempts };
+  return { kind: "taken" };
+}
+
+/**
+ * 処理の結果を書く。自分が取った回（attempts）のまま「処理中」のときだけ書ける。
+ * 期限が過ぎてほかの巡回に取り直されていたら、何も書かずに false を返す。
+ */
+export function finishEvent(
+  sql: SqlStorage,
+  event: Pick<InboxEvent, "id" | "attempts">,
+  status: Exclude<InboxStatus, "processing">,
+  nowMs: number,
+  errorName: string | null = null,
+): boolean {
+  const updated = sql
+    .exec(
+      `UPDATE inbox_events
+       SET status = ?, lease_until = NULL, last_error = ?, updated_at = ?
+       WHERE id = ? AND status = 'processing' AND attempts = ?
+       RETURNING id`,
+      status,
+      errorName,
+      new Date(nowMs).toISOString(),
+      event.id,
+      event.attempts,
+    )
+    .toArray();
+  return updated.length === 1;
+}

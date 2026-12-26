@@ -1,0 +1,448 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { getAgentByName } from "agents";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AlwaysOnAgent } from "../src/agent";
+import { type InboxConfig, inboxConfig } from "../src/inbox/config";
+import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
+import { createInboxStep } from "../src/inbox/step";
+import { claimEvent, enqueueEvent, finishEvent } from "../src/inbox/store";
+import type { PatrolContext } from "../src/patrol/run";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+type Row = {
+  id: number;
+  type: string;
+  status: string;
+  attempts: number;
+  lease_until: number | null;
+  last_error: string | null;
+};
+
+function rows(storage: DurableObjectStorage): Row[] {
+  return storage.sql
+    .exec<Row>(
+      "SELECT id, type, status, attempts, lease_until, last_error FROM inbox_events ORDER BY id",
+    )
+    .toArray();
+}
+
+/** テストごとに別の Agent（別の SQLite）を使う。 */
+async function withInbox<T>(
+  name: string,
+  callback: (context: PatrolContext, instance: AlwaysOnAgent) => T | Promise<T>,
+): Promise<T> {
+  const stub = await getAgentByName(env.AlwaysOnAgent, `inbox-${name}`);
+  return runInDurableObject(stub, (instance: AlwaysOnAgent, state) =>
+    callback({ env, storage: state.storage, now: new Date() }, instance),
+  );
+}
+
+/** 外から終わらせるまで止まる処理。 */
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
+}
+
+function config(overrides: Partial<InboxConfig> = {}): InboxConfig {
+  return { ...inboxConfig, ...overrides };
+}
+
+function quiet() {
+  return vi.spyOn(console, "log").mockImplementation(() => {});
+}
+
+describe("受信箱に入れる", () => {
+  it("出来事を「未処理」で保存する", async () => {
+    await withInbox("enqueue", ({ storage }) => {
+      const result = enqueueEvent(storage, {
+        type: "test.note",
+        dedupeKey: "a",
+        payload: { title: "架空の予定" },
+      });
+
+      expect(result.created).toBe(true);
+      expect(rows(storage)).toEqual([
+        {
+          id: result.id,
+          type: "test.note",
+          status: "pending",
+          attempts: 0,
+          lease_until: null,
+          last_error: null,
+        },
+      ]);
+    });
+  });
+
+  it("同じ出来事を 2 回入れても 1 件にまとまる", async () => {
+    await withInbox("dedupe", ({ storage }) => {
+      const first = enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: 1 });
+      const second = enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: 2 });
+      // キーが同じでも、種類が違えば別の出来事。
+      const other = enqueueEvent(storage, { type: "test.other", dedupeKey: "a", payload: 3 });
+
+      expect(second).toEqual({ id: first.id, created: false });
+      expect(other.created).toBe(true);
+      expect(rows(storage)).toHaveLength(2);
+      const payload = storage.sql
+        .exec<{ payload: string }>("SELECT payload FROM inbox_events WHERE id = ?", first.id)
+        .one().payload;
+      expect(payload).toBe("1");
+    });
+  });
+});
+
+describe("受信箱の処理", () => {
+  it("未処理 → 処理中 → 完了 と進み、中身を処理に渡す", async () => {
+    quiet();
+    await withInbox("lifecycle", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: { n: 1 } });
+      const seen: unknown[] = [];
+      const step = createInboxStep({
+        "test.note": (event) => {
+          seen.push({ payload: event.payload, attempts: event.attempts, during: rows(storage) });
+        },
+      });
+
+      await step.run(context);
+
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({
+        payload: { n: 1 },
+        attempts: 1,
+        during: [{ status: "processing" }],
+      });
+      expect(rows(storage)).toMatchObject([{ status: "done", attempts: 1, lease_until: null }]);
+
+      // 完了した出来事は、次の巡回で処理しない。
+      await step.run(context);
+      expect(seen).toHaveLength(1);
+    });
+  });
+
+  it("巡回が並行に 2 本走っても、出来事 1 件は 1 回だけ処理される", async () => {
+    quiet();
+    await withInbox("concurrent", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.slow", dedupeKey: "a", payload: null });
+      enqueueEvent(storage, { type: "test.slow", dedupeKey: "b", payload: null });
+      const { opened, open } = gate();
+      const calls: number[] = [];
+      const step = createInboxStep({
+        "test.slow": async (event) => {
+          calls.push(event.id);
+          await opened;
+        },
+      });
+
+      // 1 本目が await で止まっている間に、2 本目が始まる。
+      const first = step.run(context);
+      const second = step.run(context);
+      await Promise.resolve();
+      expect(rows(storage).map((row) => row.status)).toEqual(["processing", "processing"]);
+
+      open();
+      await Promise.all([first, second]);
+
+      expect(calls).toEqual([1, 2]);
+      expect(rows(storage)).toMatchObject([
+        { status: "done", attempts: 1 },
+        { status: "done", attempts: 1 },
+      ]);
+    });
+  });
+
+  it("並行するもう 1 本が先に終えた出来事を、あとから来た巡回は処理し直さない", async () => {
+    quiet();
+    await withInbox("concurrent-done", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.slow", dedupeKey: "a", payload: null });
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "b", payload: null });
+      const { opened, open } = gate();
+      const calls: number[] = [];
+      const step = createInboxStep({
+        "test.slow": async (event) => {
+          calls.push(event.id);
+          await opened;
+        },
+        "test.note": (event) => void calls.push(event.id),
+      });
+
+      // 1 本目は 1 件目で止まる。2 本目は 1 件目を飛ばし、2 件目を終える。
+      const first = step.run(context);
+      await step.run(context);
+      expect(rows(storage).map((row) => row.status)).toEqual(["processing", "done"]);
+
+      // 1 本目が 2 件目に来たとき、もう「完了」なので取れない。
+      open();
+      await first;
+
+      expect(calls).toEqual([1, 2]);
+      expect(rows(storage)).toMatchObject([
+        { status: "done", attempts: 1 },
+        { status: "done", attempts: 1 },
+      ]);
+    });
+  });
+
+  it("Agent の patrol() を並行に 2 回呼んでも、出来事 1 件は 1 回だけ処理される", async () => {
+    quiet();
+    const { opened, open } = gate();
+    let calls = 0;
+    // 本物の一覧に、テスト用の種類を一時的に足す。
+    inboxHandlers["test.wired"] = async () => {
+      calls += 1;
+      await opened;
+    };
+    try {
+      await withInbox("wired", async ({ storage }, instance) => {
+        enqueueEvent(storage, { type: "test.wired", dedupeKey: "a", payload: null });
+
+        const first = instance.patrol();
+        const second = instance.patrol();
+        await Promise.resolve();
+        open();
+        await Promise.all([first, second]);
+
+        expect(calls).toBe(1);
+        expect(rows(storage)).toMatchObject([{ status: "done", attempts: 1 }]);
+      });
+    } finally {
+      delete inboxHandlers["test.wired"];
+    }
+  });
+
+  it("処理が期限より長引いても、動いている間は次の巡回が取り直さない", async () => {
+    quiet();
+    await withInbox("overrun", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.slow", dedupeKey: "a", payload: null });
+      const { opened, open } = gate();
+      let calls = 0;
+      const step = createInboxStep({
+        "test.slow": async () => {
+          calls += 1;
+          await opened;
+        },
+      });
+
+      const first = step.run(context);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + inboxConfig.leaseMs + 1000);
+      await step.run(context);
+      expect(calls).toBe(1);
+
+      open();
+      await first;
+      expect(rows(storage)).toMatchObject([{ status: "done", attempts: 1 }]);
+    });
+  });
+
+  it("処理中に落ちた出来事は、期限が過ぎたら次の巡回で再開される", async () => {
+    quiet();
+    await withInbox("crash", async (context) => {
+      const { storage } = context;
+      const { id } = enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      // 処理中のまま isolate が落ちた状態を作る（「処理中」と期限だけが SQLite に残る）。
+      const claimed = claimEvent(storage.sql, id, Date.now(), inboxConfig.leaseMs, 3);
+      expect(claimed.kind).toBe("claimed");
+      const attempts: number[] = [];
+      const step = createInboxStep({ "test.note": (event) => void attempts.push(event.attempts) });
+
+      // 期限の前は拾わない。
+      await step.run(context);
+      expect(attempts).toEqual([]);
+      expect(rows(storage)).toMatchObject([{ status: "processing", attempts: 1 }]);
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + inboxConfig.leaseMs + 1000);
+      await step.run(context);
+
+      expect(attempts).toEqual([2]);
+      expect(rows(storage)).toMatchObject([{ status: "done", attempts: 2 }]);
+    });
+  });
+
+  it("取り直された出来事の古い結果は書かれない", async () => {
+    await withInbox("fencing", ({ storage }) => {
+      const { id } = enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      const now = Date.now();
+      const first = claimEvent(storage.sql, id, now, 1000, 3);
+      const second = claimEvent(storage.sql, id, now + 2000, 1000, 3);
+      if (first.kind !== "claimed" || second.kind !== "claimed") throw new Error("claim できない");
+      // 期限の前は、ほかの巡回は取れない。
+      expect(claimEvent(storage.sql, id, now + 2500, 1000, 3)).toEqual({ kind: "taken" });
+
+      expect(finishEvent(storage.sql, first.event, "done", now + 2600)).toBe(false);
+      expect(rows(storage)).toMatchObject([{ status: "processing", attempts: 2 }]);
+      expect(finishEvent(storage.sql, second.event, "done", now + 2700)).toBe(true);
+      expect(rows(storage)).toMatchObject([{ status: "done", attempts: 2 }]);
+    });
+  });
+
+  it("決めた回数だけ失敗した出来事は「失敗」で止まり、ほかを妨げない", async () => {
+    quiet();
+    await withInbox("fail", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.broken", dedupeKey: "a", payload: null });
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "b", payload: null });
+      let broken = 0;
+      let ok = 0;
+      const step = createInboxStep(
+        {
+          "test.broken": () => {
+            broken += 1;
+            throw new RangeError("boom");
+          },
+          "test.note": () => void (ok += 1),
+        },
+        config({ maxAttempts: 2 }),
+      );
+
+      await step.run(context);
+      // 1 回目の失敗は「未処理」に戻る。後ろの出来事は同じ巡回で処理される。
+      expect(rows(storage)).toMatchObject([
+        { status: "pending", attempts: 1, last_error: "RangeError" },
+        { status: "done", attempts: 1 },
+      ]);
+
+      await step.run(context);
+      expect(rows(storage)).toMatchObject([
+        { status: "failed", attempts: 2, last_error: "RangeError", lease_until: null },
+        { status: "done" },
+      ]);
+
+      // 「失敗」は、もう拾わない。
+      await step.run(context);
+      expect(broken).toBe(2);
+      expect(ok).toBe(1);
+    });
+  });
+
+  it("処理中に落ち続けた出来事も、決めた回数で「失敗」になる", async () => {
+    quiet();
+    await withInbox("crash-loop", async (context) => {
+      const { storage } = context;
+      const { id } = enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      const now = Date.now();
+      claimEvent(storage.sql, id, now, 1000, 2);
+      claimEvent(storage.sql, id, now + 2000, 1000, 2);
+      let calls = 0;
+      const step = createInboxStep(
+        { "test.note": () => void (calls += 1) },
+        config({ maxAttempts: 2 }),
+      );
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now + 10_000);
+      await step.run(context);
+
+      expect(calls).toBe(0);
+      expect(rows(storage)).toMatchObject([
+        { status: "failed", attempts: 2, last_error: "AttemptsExhausted" },
+      ]);
+    });
+  });
+
+  it("1 回の巡回で処理する件数は上限まで。残りは次の巡回で処理する", async () => {
+    quiet();
+    await withInbox("limit", async (context) => {
+      const { storage } = context;
+      for (const key of ["a", "b", "c"]) {
+        enqueueEvent(storage, { type: "test.note", dedupeKey: key, payload: null });
+      }
+      const step = createInboxStep({ "test.note": () => {} }, config({ maxEventsPerRun: 2 }));
+
+      await step.run(context);
+      expect(rows(storage).map((row) => row.status)).toEqual(["done", "done", "pending"]);
+
+      await step.run(context);
+      expect(rows(storage).map((row) => row.status)).toEqual(["done", "done", "done"]);
+    });
+  });
+
+  it("時間の上限を過ぎたら、次の出来事を始めない", async () => {
+    quiet();
+    await withInbox("budget", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "b", payload: null });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const step = createInboxStep(
+        { "test.note": () => void vi.setSystemTime(Date.now() + 1500) },
+        config({ timeBudgetMs: 1000 }),
+      );
+
+      await step.run(context);
+
+      expect(rows(storage).map((row) => row.status)).toEqual(["done", "pending"]);
+    });
+  });
+
+  it("処理を登録していない種類は、未処理のまま残り、ほかを妨げない", async () => {
+    quiet();
+    await withInbox("unknown", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.unknown", dedupeKey: "a", payload: null });
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "b", payload: null });
+      const step = createInboxStep({ "test.note": () => {} }, config({ maxEventsPerRun: 1 }));
+
+      await step.run(context);
+
+      expect(rows(storage)).toMatchObject([
+        { status: "pending", attempts: 0 },
+        { status: "done", attempts: 1 },
+      ]);
+    });
+  });
+
+  it("ログには ID・種類・状態・例外の種類だけを出す", async () => {
+    const log = quiet();
+    await withInbox("log", async (context) => {
+      const { storage } = context;
+      const { id } = enqueueEvent(storage, {
+        type: "test.broken",
+        dedupeKey: "key-secret-1",
+        payload: { title: "架空の予定 secret-2" },
+      });
+      const handlers: InboxHandlers = {
+        "test.broken": () => {
+          throw new TypeError("架空の本文 secret-3");
+        },
+      };
+
+      await createInboxStep(handlers).run(context);
+
+      const lines = log.mock.calls.map((call) => String(call[0]));
+      expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual([
+        {
+          event: "inbox_event",
+          id,
+          type: "test.broken",
+          status: "pending",
+          attempts: 1,
+          error: "TypeError",
+        },
+        {
+          event: "inbox",
+          picked: 1,
+          done: 0,
+          retry: 1,
+          failed: 0,
+          skipped: 0,
+          durationMs: expect.any(Number),
+        },
+      ]);
+      expect(lines.join("\n")).not.toContain("secret");
+    });
+  });
+});
