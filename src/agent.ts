@@ -3,6 +3,12 @@ import { type ProposalView, viewProposal } from "./approval/proposals";
 import { type AcceptResult, acceptResponse, type ResponseAction } from "./approval/respond";
 import { runMigrations } from "./db/migrate";
 import { migrations } from "./db/migrations";
+import {
+  type InstructionsView,
+  viewInstructions,
+  type WriteInstructionsResult,
+  writeInstructions,
+} from "./memory/instructions";
 import { PATROL_INTERVAL_SECONDS } from "./patrol/run";
 import { patrolSteps } from "./patrol/steps";
 import { onReminderDue } from "./reminder/deliver";
@@ -84,5 +90,18 @@ export class AlwaysOnAgent extends Agent<Env> {
   /** 管理用の受け口（POST /admin/pause・/admin/resume）から呼ぶ。 */
   adminSetPaused(paused: boolean): PauseState {
     return setPaused(this.ctx.storage.sql, paused, Date.now());
+  }
+
+  /** 管理用の受け口（GET /admin/instructions）から呼ぶ。 */
+  adminGetInstructions(): InstructionsView {
+    return viewInstructions(this.ctx.storage.sql);
+  }
+
+  /**
+   * 管理用の受け口（PUT /admin/instructions）から呼ぶ。指示を書き換える経路は、ここだけ。
+   * 停止中も受け付ける（外へ何もしない）。
+   */
+  adminSetInstructions(text: string): WriteInstructionsResult {
+    return writeInstructions(this.ctx.storage.sql, text, Date.now());
   }
 }

@@ -26,6 +26,9 @@ export class ReminderConfigError extends Error {
 /**
  * 送信箱で送信待ちのまま、判定が変わった通知を取り下げる（夜間や 1 日の上限で持ち越した分）。
  * 予定が変わった・消えた・「黙る」になったあとに、古い版の通知を送らないため。
+ * 版だけが変わった予定（開始時刻と timing が同じ）の通知は、取り下げない。同じ内容の通知なので、
+ * 新しい版では貯め直さず、この通知をそのまま送る（handleReminderDue の `findNotified` と対になる。
+ * ここで取り下げると、どちらの版でも通知されなくなる）。
  * 読むのは送信待ちの通知だけ（索引 outbox_status）。
  */
 function withdrawStale(sql: SqlStorage, nowMs: number): number {
@@ -36,8 +39,9 @@ function withdrawStale(sql: SqlStorage, nowMs: number): number {
     const judgment = getActiveJudgment(sql, target.eventId);
     const current =
       judgment?.decision === "notify" &&
-      judgment.eventVersion === target.eventVersion &&
-      judgment.timing === target.timing;
+      judgment.timing === target.timing &&
+      (judgment.eventVersion === target.eventVersion ||
+        judgment.startsAt === pending.eventStartsAt);
     if (!current && withdrawNotification(sql, pending.id, nowMs)) withdrawn += 1;
   }
   return withdrawn;
