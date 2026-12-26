@@ -3,7 +3,8 @@ import { evictDurableObject } from "cloudflare:test";
 import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleAdminRequest } from "../src/admin/routes";
-import { migration } from "../src/db/migrations/0005_runlog";
+import { migrations } from "../src/db/migrations";
+import { migration } from "../src/db/migrations/0004_runlog";
 import type { PatrolContext, PatrolStep } from "../src/patrol/run";
 import { runlogAdminRoutes } from "../src/runlog/admin";
 import { runlogConfig } from "../src/runlog/config";
@@ -53,9 +54,10 @@ function addRun(sql: SqlStorage, at: number, outcome: "ok" | "failed" = "ok"): v
   finishRun(sql, startRun(sql, at), at + 1000, outcome, steps);
 }
 
-describe("マイグレーション 0005", () => {
-  it("番号は 5 で、up を単体で流すと 4 つの表ができ、停止中ではない", async () => {
-    expect(migration.id).toBe(5);
+describe("マイグレーション 0004", () => {
+  it("番号は 4 で一覧に入っていて、起動すると 4 つの表ができ、停止中ではない", async () => {
+    expect(migration.id).toBe(4);
+    expect(migrations[3]).toBe(migration);
     await inAgent("runlog-migration", (storage) => {
       const tables = storage.sql
         .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")

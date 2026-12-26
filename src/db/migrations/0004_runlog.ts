@@ -10,8 +10,8 @@ import type { Migration } from "../migrate";
  * - control_events: 停止と再開の記録。
  */
 export const migration: Migration = {
-  id: 5,
-  name: "0005_runlog",
+  id: 4,
+  name: "0004_runlog",
   up(sql) {
     sql.exec(`
       CREATE TABLE patrol_runs (

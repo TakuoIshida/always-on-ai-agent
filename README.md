@@ -23,6 +23,7 @@ src/
     step.ts             巡回のたびに受信箱を処理する PatrolStep
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
+  outbox/               送信箱。通知を貯めてから ntfy に送る
   admin/                管理用の受け口の認証（ADMIN_TOKEN）と一覧
   runlog/               実行の記録（巡回・LLM の呼び出し）、停止スイッチ、集計
 test/                   Workers の実行環境で動くテスト
@@ -118,9 +119,50 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 - `LLM_PROVIDERS` を `"workers-ai"` にすると、OpenRouter には何も送らない。
 - 切り替えの表、JSON の読み方、OpenRouter の確認手順は [docs/llm.md](docs/llm.md)。
 
-## 実行の記録と停止（管理用の受け口）
+## 通知（送信箱）
 
-> **未配線。** いま動くのは認証・`GET /health`・`POST /admin/wake` まで。記録・停止・`/admin/status` は、マイグレーション 0003・0004 が main に入ったあとに 0005 を登録して配線する（本体とテストは `src/runlog/` と `test/runlog.test.ts` にある）。
+通知は Agent の SQLite の `outbox` に貯め、巡回のたびに送る。試作の送信先は ntfy。
+
+- 貯める: `enqueueNotification(storage, { dedupeKey, eventStartsAt, kind }, now)`（`src/outbox/outbox.ts`）。同じ `dedupeKey` は 1 件だけ貯まる。
+- 文面: `src/outbox/messages.ts` の固定の文だけ。呼び出し側は種類（`kind`）を選ぶだけで、文字列を渡せない。ntfy はトピック名を知っている人が通知を読めるので、予定名・時刻・場所を書かない。
+- 送る: 巡回の処理 `outboxStep`（`src/outbox/step.ts`）。
+- 送信先の入口は `createSender()`（`src/outbox/sender.ts`）の 1 か所。FCM に移すときは、ここを差し替える。
+
+送るときの決まり:
+
+| 決まり     | 内容                                                                                             |
+| ---------- | ------------------------------------------------------------------------------------------------ |
+| 時間帯     | 22:00〜7:00（日本時間）は送らない。7:00 以降の最初の巡回で送る                                   |
+| 予定の開始 | 開始時刻になったら、送らずに `expired` にする                                                    |
+| 1 日の件数 | 送信に成功した通知が、日本時間の 0 時区切りで 3 件まで。4 件目からは次の日に持ち越す             |
+| 順番       | 始まるのが早い予定から                                                                           |
+| 送り直し   | 失敗（ネットワーク・時間切れ 10 秒・4xx・5xx）は次の巡回で送り直す。8 回（約 2 時間）で `failed` |
+| 並行       | 送る前に、1 つの UPDATE で `sending` にする。巡回が並行に動いても、同じ通知を 2 回取らない       |
+
+時間帯・予定の開始・1 日の件数は、巡回の開始時刻でなく、通知 1 件を送る直前の実時刻で判定する。巡回の前段（受信箱）や先の送信が長引いて 22:00 や予定の開始をまたいだら、送らない。
+
+状態: `pending`（送信待ち）→ `sending`（送信中）→ `sent` / `expired` / `failed`。
+
+二重に届く場合（防ぎきれない）:
+
+- ntfy には届いたが、`sent` を記録する前に Agent が落ちたとき。`sending` のまま 5 分たった通知は、落ちたとみなして送り直す。届かないより、2 回届くほうを選んだ。
+- ntfy には届いたが、応答が時間切れ・切断になったとき。
+- どちらも、同じ通知は同じ `sequence_id` で送る。ntfy の公式ドキュメントでは、同じ sequence ID の通知はクライアントが前の通知と置き換える（サーバーには 2 件残る）。端末で 1 件にまとまるかは、実機では未確認。
+- 二重に届いた分は、1 日 3 件に 1 件としてしか数えない。
+
+設定:
+
+- `NTFY_TOPIC`（Secret）: トピック名。推測されにくい長い乱数にする。ログと URL に出さない（JSON の本文に入れて、サーバーのルートに POST する）。
+- `NTFY_SERVER_URL`（`wrangler.jsonc` の `vars`）: 既定は `https://ntfy.sh`。
+- `NTFY_TOPIC` が無いあいだは、送らずに貯めたままにし、`{"event":"outbox_skipped","reason":"not_configured"}` を出す。
+
+ログは通知の ID・状態・失敗の種類だけ。
+
+```json
+{ "event": "outbox", "id": 1, "status": "pending", "error": "http_5xx", "attempts": 1 }
+```
+
+## 実行の記録と停止（管理用の受け口）
 
 Agent の SQLite は `wrangler d1` で見られない。中身は、認証付きの受け口から見る。
 
@@ -221,6 +263,8 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
 いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）と `ADMIN_TOKEN`（管理用の受け口。無ければ `/admin/*` をすべて拒む）。
+
+通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
 
 ## デプロイ
 

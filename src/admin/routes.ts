@@ -2,6 +2,7 @@ import { getAgentByName } from "agents";
 import { AGENT_NAME } from "../agent";
 import { safeErrorName } from "../inbox/step";
 import { logEvent } from "../log";
+import { runlogAdminRoutes } from "../runlog/admin";
 import { type AdminSecrets, isAuthorized } from "./auth";
 
 /** 「メソッド パス」ごとの処理。例: `"GET /admin/status"`。 */
@@ -47,11 +48,16 @@ export async function handleAdminRequest(
 
 /** 管理用の受け口の一覧。足すときは、ここに 1 行足す。 */
 export function adminRoutes(env: AdminEnv): AdminRoutes {
+  const agent = () => getAgentByName(env.AlwaysOnAgent, AGENT_NAME);
   return {
     // Agent を起こす。最初の 1 回で、マイグレーションと巡回の予約が行われる。
     "POST /admin/wake": async () => {
-      await getAgentByName(env.AlwaysOnAgent, AGENT_NAME);
+      await agent();
       return Response.json({ ok: true });
     },
+    ...runlogAdminRoutes({
+      status: async () => (await agent()).adminStatus(),
+      setPaused: async (paused) => (await agent()).adminSetPaused(paused),
+    }),
   };
 }
