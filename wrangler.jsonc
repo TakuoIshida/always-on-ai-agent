@@ -12,4 +12,6 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AlwaysOnAgent"] }],
   // console.log の構造化ログを Workers Logs に残す。
   "observability": { "enabled": true },
+  // 通知の送信先（ntfy）のサーバー。トピック名は Secret の NTFY_TOPIC に入れる。
+  "vars": { "NTFY_SERVER_URL": "https://ntfy.sh" },
 }

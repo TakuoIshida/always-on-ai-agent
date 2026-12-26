@@ -1,0 +1,194 @@
+import { logEvent } from "../log";
+import { isNotificationKind, messageFor, type NotificationKind } from "./messages";
+import type { NotificationSender } from "./sender";
+import { isQuietHours, startOfJstDay } from "./time";
+
+/** 1 日（日本時間の 0 時区切り）に送る通知の上限。 */
+export const DAILY_LIMIT = 3;
+
+/**
+ * 1 件の通知を送ろうとする回数の上限。
+ * 巡回は 15 分ごとなので、8 回で約 2 時間。「1 時間前」の通知の猶予（巡回 4 回）を使い切れて、
+ * 設定の誤りなどで直らない失敗のときに、ntfy を叩き続けない。
+ */
+export const MAX_ATTEMPTS = 8;
+
+/**
+ * 「送信中」のまま、この時間を過ぎた通知は、途中で落ちたとみなして送り直す。
+ * 1 回の巡回で送るのは最大 3 件 × 時間切れ 10 秒なので、生きている送信はこれより短い。
+ */
+export const CLAIM_STALE_MS = 5 * 60 * 1000;
+
+export type OutboxStatus = "pending" | "sending" | "sent" | "expired" | "failed";
+
+export type EnqueueInput = {
+  /** 重複を除くキー。同じキーは 1 件だけ貯まる。通知には載せない。 */
+  dedupeKey: string;
+  /** 対象の予定の開始時刻。これを過ぎたら送らない。 */
+  eventStartsAt: Date;
+  /** 文面の種類。文字列そのものは受け取らない。 */
+  kind: NotificationKind;
+};
+
+/** 通知を送信箱に貯める。送るのは、次の巡回の flushOutbox。 */
+export function enqueueNotification(
+  storage: DurableObjectStorage,
+  input: EnqueueInput,
+  now: Date,
+): { id: number; created: boolean } {
+  const startsAt = input.eventStartsAt.getTime();
+  if (Number.isNaN(startsAt)) throw new RangeError("eventStartsAt が日時でない");
+
+  const inserted = storage.sql
+    .exec<{ id: number }>(
+      `INSERT INTO outbox (dedupe_key, sequence_id, kind, event_starts_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (dedupe_key) DO NOTHING
+       RETURNING id`,
+      input.dedupeKey,
+      crypto.randomUUID(),
+      input.kind,
+      startsAt,
+      now.getTime(),
+      now.getTime(),
+    )
+    .toArray();
+  const created = inserted[0];
+  if (created) {
+    logEvent("outbox", { id: created.id, status: "pending" });
+    return { id: created.id, created: true };
+  }
+  const existing = storage.sql
+    .exec<{ id: number }>("SELECT id FROM outbox WHERE dedupe_key = ?", input.dedupeKey)
+    .one();
+  return { id: existing.id, created: false };
+}
+
+/** 途中で落ちて「送信中」のまま残った通知を、送信待ちに戻す。上限に達していたら終える。 */
+function releaseStaleClaims(sql: SqlStorage, nowMs: number): void {
+  const rows = sql
+    .exec<{ id: number; status: OutboxStatus }>(
+      `UPDATE outbox
+       SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END,
+           last_error = 'interrupted', updated_at = ?
+       WHERE status = 'sending' AND claimed_at <= ?
+       RETURNING id, status`,
+      MAX_ATTEMPTS,
+      nowMs,
+      nowMs - CLAIM_STALE_MS,
+    )
+    .toArray();
+  for (const row of rows)
+    logEvent("outbox", { id: row.id, status: row.status, error: "interrupted" });
+}
+
+/** 予定が始まった通知は、送らずに終える。 */
+function expireStarted(sql: SqlStorage, nowMs: number): void {
+  const rows = sql
+    .exec<{ id: number }>(
+      `UPDATE outbox SET status = 'expired', updated_at = ?
+       WHERE status = 'pending' AND event_starts_at <= ?
+       RETURNING id`,
+      nowMs,
+      nowMs,
+    )
+    .toArray();
+  for (const row of rows) logEvent("outbox", { id: row.id, status: "expired" });
+}
+
+/**
+ * 通知 1 件を「送信中」にする。取れたら、その行を返す。
+ * 送信待ちであること・予定が始まっていないこと・今日の件数が上限より少ないことを、
+ * 1 つの UPDATE で確かめる。巡回が並行に 2 本動いても、同じ通知を 2 回取れず、上限も超えない。
+ * 件数には、送信済みに加えて送信中も数える。
+ */
+function claim(
+  sql: SqlStorage,
+  id: number,
+  now: Date,
+): { sequence_id: string; kind: string; attempts: number } | undefined {
+  const nowMs = now.getTime();
+  return sql
+    .exec<{ sequence_id: string; kind: string; attempts: number }>(
+      `UPDATE outbox
+       SET status = 'sending', claimed_at = ?, attempts = attempts + 1, updated_at = ?
+       WHERE id = ? AND status = 'pending' AND event_starts_at > ?
+         AND (SELECT count(*) FROM outbox
+              WHERE status = 'sending' OR (status = 'sent' AND sent_at >= ?)) < ?
+       RETURNING sequence_id, kind, attempts`,
+      nowMs,
+      nowMs,
+      id,
+      nowMs,
+      startOfJstDay(now),
+      DAILY_LIMIT,
+    )
+    .toArray()[0];
+}
+
+/**
+ * 貯まった通知を送る。巡回のたびに呼ぶ。
+ * - 22:00〜7:00（日本時間）は送らない。7:00 以降の最初の巡回で送る。
+ * - 予定が始まっていたら、送らずに expired にする。
+ * - 送信に成功した通知が今日（日本時間）3 件に達したら、残りは次の日に持ち越す。
+ * - 失敗したら pending に戻し、次の巡回で送り直す。MAX_ATTEMPTS 回で failed にする。
+ */
+export async function flushOutbox(
+  context: { storage: DurableObjectStorage; now: Date },
+  sender: NotificationSender | undefined,
+): Promise<void> {
+  const sql = context.storage.sql;
+  const nowMs = context.now.getTime();
+
+  releaseStaleClaims(sql, nowMs);
+  expireStarted(sql, nowMs);
+  if (isQuietHours(context.now)) return;
+
+  // 始まるのが早い予定から。1 回の巡回で試すのは、1 日の上限の件数まで。
+  const candidates = sql
+    .exec<{ id: number }>(
+      "SELECT id FROM outbox WHERE status = 'pending' ORDER BY event_starts_at, id LIMIT ?",
+      DAILY_LIMIT,
+    )
+    .toArray();
+  if (candidates.length === 0) return;
+  if (!sender) {
+    // 送信先の設定が無い。送ろうとした回数に数えず、貯めたままにする。
+    logEvent("outbox_skipped", { reason: "not_configured" });
+    return;
+  }
+
+  for (const { id } of candidates) {
+    const claimed = claim(sql, id, context.now);
+    if (!claimed) continue;
+
+    const result = isNotificationKind(claimed.kind)
+      ? await sender.send({ sequenceId: claimed.sequence_id, ...messageFor(claimed.kind) })
+      : ({ ok: false, reason: "unknown_kind" } as const);
+
+    if (result.ok) {
+      // 届いた事実を残す。送信中のあいだに状態が変わっていても、送信済みにする。
+      sql.exec(
+        `UPDATE outbox SET status = 'sent', sent_at = ?, last_error = NULL, updated_at = ?
+         WHERE id = ?`,
+        nowMs,
+        nowMs,
+        id,
+      );
+      logEvent("outbox", { id, status: "sent" });
+      continue;
+    }
+    const giveUp = claimed.attempts >= MAX_ATTEMPTS || result.reason === "unknown_kind";
+    const status: OutboxStatus = giveUp ? "failed" : "pending";
+    // 送信中のあいだに別の巡回が状態を変えていたら、上書きしない。
+    sql.exec(
+      `UPDATE outbox SET status = ?, last_error = ?, updated_at = ?
+       WHERE id = ? AND status = 'sending'`,
+      status,
+      result.reason,
+      nowMs,
+      id,
+    );
+    logEvent("outbox", { id, status, error: result.reason, attempts: claimed.attempts });
+  }
+}
