@@ -96,4 +96,6 @@ export type LlmEnv = {
   LLM_WORKERS_AI_MODEL?: string;
   LLM_OPENROUTER_MODEL?: string;
   LLM_TIMEOUT_SECONDS?: string;
+  /** "omit"（既定。OpenRouter に思考の指定を送らない）/ "send"。 */
+  LLM_OPENROUTER_REASONING?: string;
 };

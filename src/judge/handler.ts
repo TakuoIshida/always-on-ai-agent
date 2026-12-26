@@ -168,13 +168,26 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
     const finishedAt = clock();
     const outcome = storage.transactionSync(() => {
       const current = readJudgmentRow(sql, payload.eventId);
+      // LLM を待つ間に、より新しい出来事がこの予定を書いた（削除・変更・始まった予定）。
+      // 新しい側が取り消しの行を残しただけでも、ここで止める（消えた予定に提案を作らない）。
       if (!current || current.inboxEventId !== event.id) return { saved: false as const };
+      // 同じ出来事のもう 1 本が、先に判定を保存した。あとの答えで上書きしない。
       if (current.status === "active") return { saved: false as const };
 
       let proposalId: string | null = null;
-      let proposal: "created" | "existing" | "closed" | "failed" | "not_wired" | "none" = "none";
+      let proposal:
+        | "created"
+        | "existing"
+        | "closed"
+        | "failed"
+        | "not_wired"
+        | "no_tasks"
+        | "none" = "none";
       if (judgment.decision === "silent") {
         deps.invalidateProposals?.(storage, payload.eventId, finishedAt);
+      } else if (judgment.tasks.length === 0) {
+        // 案をすべて捨てた（リンクだけなど）。承認するものが無いので、判定だけを残す。
+        proposal = "no_tasks";
       } else if (!deps.createProposal) {
         proposal = "not_wired";
       } else {

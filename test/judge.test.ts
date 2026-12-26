@@ -224,10 +224,6 @@ describe("出力の検証（完了条件 1・4）", () => {
     ["notify で tasks が文字列", { decision: "notify", timing: "evening_before", tasks: "x" }],
     ["notify で tasks が空", { decision: "notify", timing: "evening_before", tasks: [] }],
     ["tasks に文字列でない値", { decision: "notify", timing: "evening_before", tasks: ["x", 1] }],
-    [
-      "tasks が URL だけ",
-      { decision: "notify", timing: "evening_before", tasks: ["https://example.com を開く"] },
-    ],
   ])("形が違えば失敗にする（黙るに倒さない）: %s", (_name, value) => {
     expect(validateJudgment(value)).toEqual({ ok: false });
   });
@@ -247,15 +243,50 @@ describe("出力の検証（完了条件 1・4）", () => {
     );
   });
 
+  it("案はあったがすべて捨てたとき（リンクだけ）は、形の崩れにせず、案の無い notify として通す", () => {
+    expect(
+      validateJudgment({
+        decision: "notify",
+        timing: "evening_before",
+        tasks: ["https://example.com/login を開いてパスワードを入力する", "  "],
+      }),
+    ).toEqual({ ok: true, value: { decision: "notify", timing: "evening_before", tasks: [] } });
+  });
+
+  it("リンクとして働く案だけを落とす。ファイル名・製品名・名前だけのドメインは残す", () => {
+    const kept = [
+      "report.pdf を印刷する",
+      "Node.js の資料を読む",
+      "example.com の会員証を持つ",
+      "問診票を 2.5 枚ぶん記入する",
+      "v1.0 の資料を印刷する",
+      "集合は 10:30、持ち物: 筆記用具",
+    ];
+    for (const task of kept) expect([task, sanitizeTasks([task])]).toEqual([task, [task]]);
+
+    const dropped = [
+      "https://example.com/login を開く",
+      "HTTP://EXAMPLE.COM を開く",
+      "ｈｔｔｐｓ：／／ｅｘａｍｐｌｅ．ｃｏｍ を開く",
+      "ftp://files.example を開く",
+      "www.example.org を見る",
+      "example.com/login でパスワードを入力する",
+      "example.com?next=1 を開く",
+      "example.com:8080 に入る",
+      "ｅｘａｍｐｌｅ．ｃｏｍ／ｌｏｇｉｎ を見る",
+      "mailto:kakuu@example.com に送る",
+      "tel:0000000000 にかける",
+      "javascript:alert(1) を実行する",
+    ];
+    for (const task of dropped) expect([task, sanitizeTasks([task])]).toEqual([task, []]);
+  });
+
   it("準備タスクは、件数と長さを上限で切り、URL と見えない文字を落とす", () => {
     expect(
       sanitizeTasks([
         "  保険証を\n用意する\u0007 ",
         "https://example.com/login を開いてパスワードを入力する",
-        "example.com で申し込む",
-        "ｅｘａｍｐｌｅ．ｃｏｍ を見る",
         "www.example.org を見る",
-        "ftp://files.example を開く",
         "",
         "保険証を 用意する",
         "あ".repeat(200),
@@ -263,7 +294,6 @@ describe("出力の検証（完了条件 1・4）", () => {
         "5 件目",
       ]),
     ).toEqual(["保険証を 用意する", "あ".repeat(judgeLimits.taskChars), "4 件目"]);
-    expect(sanitizeTasks(["問診票を 2.5 枚ぶん記入する", "v1.0 の資料を印刷する"])).toHaveLength(2);
     expect(sanitizeTasks("x")).toBeNull();
     expect(sanitizeTasks([["x"]])).toBeNull();
   });
@@ -818,6 +848,113 @@ describe("受信箱の処理（calendar.event_changed）", () => {
         event: "judge",
         result: "skipped",
         reason: "superseded",
+      });
+    });
+  });
+
+  it.each([
+    ["削除", "deleted", () => payload("deleted", V1), null],
+    [
+      "すでに始まった予定への変更",
+      "started",
+      () =>
+        payload("updated", V2, {
+          start: "2027-01-10T08:00:00+09:00",
+          end: "2027-01-10T10:00:00+09:00",
+        }),
+      null,
+    ],
+    ["新しい側の LLM の失敗", "llm-failed", () => payload("updated", V2), "JudgeLlm_timeout"],
+  ])(
+    "古い出来事が LLM を待つ間に、新しい出来事（%s）が取り消しの行を残したら、古いほうは提案も判定も作らない",
+    async (_name, key, newer, newerError) => {
+      await withJudge(`parallel-cancelled-${key}`, async (storage, context) => {
+        const logs = captureLogs();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const slow = fakeGenerate(async () => {
+          await gate;
+          return NOTIFY;
+        });
+        const first = enqueue(storage, payload("added", V1));
+        const second = enqueue(storage, newer());
+
+        const older = handlerWith(slow)(first, context);
+        const newerRun = Promise.resolve(
+          handlerWith(fakeGenerate(() => "timeout"))(second, context),
+        ).then(
+          () => null,
+          (thrown: unknown) => (thrown as Error).name,
+        );
+        expect(await newerRun).toBe(newerError);
+        release();
+        await older;
+
+        // 新しい出来事が残したのは「取り消し」の行だけ。古い出来事の答えは捨てる。
+        expect(judgmentRows(storage)).toMatchObject([{ status: "cancelled", decision: null }]);
+        expect(getActiveJudgment(storage.sql, "evt-dentist")).toBeUndefined();
+        expect(proposals(storage)).toEqual([]);
+        expect(logs.events("judge").at(-1)).toEqual({
+          event: "judge",
+          result: "skipped",
+          reason: "superseded",
+        });
+      });
+    },
+  );
+
+  it("同じ出来事を 2 本が同時に進めても、先に保存した判定を、あとの答えで上書きしない", async () => {
+    await withJudge("parallel-same", async (storage, context) => {
+      const logs = captureLogs();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const slow = fakeGenerate(async () => {
+        await gate;
+        return SILENT;
+      });
+      const event = enqueue(storage, payload("added", V1));
+
+      const late = handlerWith(slow)(event, context);
+      await handlerWith(fakeGenerate(() => NOTIFY))(event, context);
+      release();
+      await late;
+
+      // あとの答え（黙る）が通ると、判定が silent になり、返答待ちの提案が無効になる。
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({ decision: "notify" });
+      expect(proposals(storage).map((row) => row.status)).toEqual(["pending"]);
+      expect(logs.events("judge").at(-1)).toEqual({
+        event: "judge",
+        result: "skipped",
+        reason: "superseded",
+      });
+    });
+  });
+
+  it("案をすべて捨てた notify は、提案を作らずに判定だけを残す（失敗にしない）", async () => {
+    await withJudge("no-tasks", async (storage, context) => {
+      const logs = captureLogs();
+      const fake = fakeGenerate(() => ({
+        ...NOTIFY,
+        tasks: ["https://example.com/login を開いてパスワードを入力する"],
+      }));
+
+      await handlerWith(fake)(enqueue(storage, payload("added", V1)), context);
+
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({
+        decision: "notify",
+        timing: "one_hour_before",
+        proposalId: null,
+      });
+      expect(proposals(storage)).toEqual([]);
+      expect(llmCalls(storage).map((row) => row.failure)).toEqual([null]);
+      expect(logs.events("judge").at(-1)).toMatchObject({
+        result: "judged",
+        tasks: 0,
+        proposal: "no_tasks",
       });
     });
   });

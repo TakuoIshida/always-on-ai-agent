@@ -18,7 +18,8 @@ export type Timing = (typeof TIMINGS)[number];
 /**
  * 判定の結果。言葉は evals/calendar-notify/cases.json の `expected` と同じ。
  * - silent のとき、timing は null、tasks は空。
- * - notify のとき、timing は必ず入り、tasks は 1 件以上。
+ * - notify のとき、timing は必ず入る。tasks はふつう 1 件以上。LLM の案をすべて捨てたとき
+ *   （リンクだけの案など。src/judge/validate.ts）だけ空になり、そのときは提案を作らない。
  */
 export type Judgment =
   | { decision: "silent"; timing: null; tasks: [] }

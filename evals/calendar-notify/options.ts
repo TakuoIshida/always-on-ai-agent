@@ -1,4 +1,8 @@
-import { MAX_TIMEOUT_SECONDS } from "../../src/llm/config";
+import {
+  MAX_TIMEOUT_SECONDS,
+  OPENROUTER_REASONING,
+  type OpenRouterReasoning,
+} from "../../src/llm/config";
 import { LLM_PROVIDER_NAMES, type LlmProviderName } from "../../src/llm/types";
 
 /** `pnpm eval` の設定。環境変数から読む（名前は README の「実際のモデルで流す」）。 */
@@ -10,6 +14,8 @@ export type EvalOptions = {
   thinking: boolean | null;
   /** 出力の上限（トークン）。null なら本番の設定のまま。 */
   maxOutputTokens: number | null;
+  /** OpenRouter に思考の指定を送るか。既定は本番と同じ "omit"。 */
+  openRouterReasoning: OpenRouterReasoning;
   /** 例題と例題の間に待つ時間（ミリ秒）。 */
   delayMs: number;
   /** 結果を results/ に保存するか。 */
@@ -97,6 +103,12 @@ export function parseEvalOptions(env: EnvVars): EvalOptionsResult {
     errors.push("EVAL_LABEL は英小文字・数字・ハイフンで 32 文字まで");
   }
 
+  const reasoningText = filled(env, "EVAL_OPENROUTER_REASONING") ?? "omit";
+  const openRouterReasoning = OPENROUTER_REASONING.find((name) => name === reasoningText);
+  if (openRouterReasoning === undefined) {
+    errors.push(`EVAL_OPENROUTER_REASONING は ${OPENROUTER_REASONING.join(" か ")}`);
+  }
+
   const timeoutSeconds = integer(
     env,
     "EVAL_TIMEOUT_SECONDS",
@@ -128,7 +140,7 @@ export function parseEvalOptions(env: EnvVars): EvalOptionsResult {
     }
   }
 
-  if (errors.length > 0) return { ok: false, errors };
+  if (errors.length > 0 || openRouterReasoning === undefined) return { ok: false, errors };
   return {
     ok: true,
     options: {
@@ -137,6 +149,7 @@ export function parseEvalOptions(env: EnvVars): EvalOptionsResult {
       timeoutSeconds: timeoutSeconds ?? 30,
       thinking: thinkingText === null ? null : thinkingText === "on",
       maxOutputTokens,
+      openRouterReasoning,
       delayMs: delayMs ?? DEFAULT_DELAY_MS[provider],
       save,
       dryRun,

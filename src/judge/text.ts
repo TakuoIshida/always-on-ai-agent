@@ -16,15 +16,26 @@ export function truncateChars(value: string, max: number): string {
 }
 
 /**
- * URL か、ドメインの形（例: example.com）を含むか。
- * 準備タスクの案は承認の画面に出る。LLM が予定名から写した行き先を、人に踏ませない。
+ * リンクとして働く文字列を含むか。
+ *
+ * 準備タスクの案は承認の「詳細を見る」に出る。LLM が予定名から写した行き先を、人に開かせない。
+ * 落とすのは、そのまま開ける・貼れば開ける形だけ:
+ * - スキーム付きの URL（`https://…`、`ftp://…` など）
+ * - スラッシュの無いスキーム（`mailto:`、`tel:`、`sms:`、`javascript:`、`data:`）
+ * - `www.` で始まるもの
+ * - パス・クエリ・ポートを伴うドメイン（`example.com/login`、`example.com?x=1`、`example.com:8080`）
+ *
+ * 落とさないもの: 名前だけのドメインの形（`report.pdf`、`Node.js`、`example.com`）。
+ * ファイル名や製品名と見分けられず、落とすと役に立つ案まで消える。「詳細を見る」は HTML を
+ * エスケープして出すので、文字として残るだけならリンクにはならない。
  * 全角の英数字・記号は NFKC で半角にそろえてから見る。
  */
 export function containsLink(value: string): boolean {
   const text = value.normalize("NFKC");
   return (
     /[a-z][a-z0-9+.-]*:\/\//iu.test(text) ||
-    /\bwww\./iu.test(text) ||
-    /(?<![a-z0-9-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?![a-z0-9-])/iu.test(text)
+    /(?<![a-z0-9])(?:mailto|tel|sms|javascript|data):\S/iu.test(text) ||
+    /(?<![a-z0-9-])www\.[a-z0-9-]/iu.test(text) ||
+    /(?<![a-z0-9-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+|[/?#]\S)/iu.test(text)
   );
 }

@@ -1,3 +1,4 @@
+import type { OpenRouterReasoning } from "./config";
 import { toMessages } from "./messages";
 import type { LlmFailureKind, LlmOptions, LlmPrompt, ProviderOutcome } from "./types";
 import { readChatContent } from "./workers-ai";
@@ -28,6 +29,7 @@ export async function callOpenRouter(
   prompt: LlmPrompt,
   signal: AbortSignal,
   options: LlmOptions = {},
+  reasoning: OpenRouterReasoning = "omit",
 ): Promise<ProviderOutcome> {
   let response: Response;
   let body: unknown;
@@ -40,7 +42,7 @@ export async function callOpenRouter(
         messages: toMessages(prompt),
         response_format: { type: "json_object" },
         provider: { data_collection: "deny" },
-        ...openRouterOptions(options),
+        ...openRouterOptions(options, reasoning),
       }),
       signal,
     });
@@ -64,15 +66,32 @@ export async function callOpenRouter(
 
 /**
  * 呼び出しごとの調整を、OpenRouter の項目名にする。
- * - 出力の上限: `max_tokens`（思考の分も含む）
- * - 思考: `reasoning.enabled`
  * https://openrouter.ai/docs/api/reference/parameters
  * https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
+ *
+ * 思考の指定は、設定が "send" のときだけ送る。
+ * - 思考なし: `reasoning: { effort: "none" }`（ドキュメントが無効化として挙げる形）
+ * - 思考あり: `reasoning: { enabled: true }`
+ *
+ * 既定の "omit" では `reasoning` を送らない。思考を切れないモデルは `effort: "none"` を拒む、と
+ * ドキュメントにあり、拒まれると切り替え先が毎回エラーになる（Workers AI の障害時に全滅する）。
+ * 「思考なし」を頼まれたのに送らないときは、出力の上限（`max_tokens`）も送らない。
+ * 上限は思考の分も含むので、思考が動いたまま絞ると、答えが途中で切れうる。
+ * OpenRouter の無料枠は回数で数えるので、上限を外しても枠の減り方は変わらない。
  */
-function openRouterOptions(options: LlmOptions): Record<string, unknown> {
+function openRouterOptions(
+  options: LlmOptions,
+  reasoning: OpenRouterReasoning,
+): Record<string, unknown> {
+  const send = reasoning === "send";
+  const thinkingMayRun = !send && options.thinking === false;
   return {
-    ...(options.maxOutputTokens === undefined ? {} : { max_tokens: options.maxOutputTokens }),
-    ...(options.thinking === undefined ? {} : { reasoning: { enabled: options.thinking } }),
+    ...(options.maxOutputTokens === undefined || thinkingMayRun
+      ? {}
+      : { max_tokens: options.maxOutputTokens }),
+    ...(!send || options.thinking === undefined
+      ? {}
+      : { reasoning: options.thinking ? { enabled: true } : { effort: "none" } }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
   };
 }

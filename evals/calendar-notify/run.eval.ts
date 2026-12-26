@@ -39,6 +39,7 @@ async function promptFingerprint(options: EvalOptions): Promise<string> {
     judgeLlmOptions,
     options.thinking,
     options.maxOutputTokens,
+    options.provider === "openrouter" ? options.openRouterReasoning : null,
   ]);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
   return Array.from(new Uint8Array(digest).slice(0, 6), (byte) =>
@@ -56,6 +57,7 @@ function realGenerate(options: EvalOptions, usages: TokenUsage[]): JudgeGenerate
       openrouter: options.provider === "openrouter" ? options.model : "",
     },
     timeoutMs: options.timeoutSeconds * 1000,
+    openRouterReasoning: options.openRouterReasoning,
   };
   const env =
     credentials.provider === "workers-ai"

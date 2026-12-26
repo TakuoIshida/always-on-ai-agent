@@ -87,6 +87,7 @@ EVAL_DRY_RUN=1 pnpm eval
 | `EVAL_MODEL` | 本番と同じモデル | モデル ID |
 | `EVAL_THINKING` | 本番の設定（off） | `on` / `off`。思考の有無を比べるとき |
 | `EVAL_MAX_OUTPUT_TOKENS` | 本番の設定（300） | 出力の上限。思考を on にするときは増やす |
+| `EVAL_OPENROUTER_REASONING` | 本番の設定（`omit`） | `omit` / `send`。OpenRouter に思考の指定を送るか |
 | `EVAL_TIMEOUT_SECONDS` | `30` | 1 回の時間切れ |
 | `EVAL_DELAY_MS` | Workers AI は 0、OpenRouter は 3100 | 例題の間に待つ時間 |
 | `EVAL_SAVE` | `0` | `1` で結果を `results/` に保存する |
@@ -99,6 +100,7 @@ EVAL_DRY_RUN=1 pnpm eval
 - トークンの権限: 公式の手順は、テンプレート「Workers AI」（Read と Edit）でトークンを作る。モデルを呼ぶだけなら Read で足りるかは**未確認**。
 - 出る表: 正答率、JSON の崩れ、答えが返らなかった数、分類別の内訳、外した例題の ID と理由、1 回あたりのトークン数（応答の `usage`）と Neurons の見積もり。
 - 使う枠: 1 回の実行で 30 回呼ぶ。Workers AI は見積もりで約 800 Neurons（1 万/日の約 8 %。思考を on にすると増える）。OpenRouter は 50 回/日のうち 30 回。本番と同じアカウントで流すと、その日の本番の枠が減る。
+- **OpenRouter で思考なしの指定が通るかは未確認。** `EVAL_PROVIDER=openrouter EVAL_OPENROUTER_REASONING=send pnpm eval` で確かめる。拒まれたら（「答えが返らなかった」が並ぶ = `provider_error` が続く）、OpenRouter へは思考の指定を送らない設定（`LLM_OPENROUTER_REASONING` を `omit`。既定）のままにする。根拠と手順は [docs/llm.md](../../docs/llm.md) の「OpenRouter と思考の指定」。
 - 読めない設定は、既定値で埋めずに止まる（意図しないモデルに流さないため）。
 - モデルを足したら、`src/runlog/config.ts` に Neurons の単価を足す（無いと見積もりが出ない）。
 - 結果の置き場所と中身は [results/README.md](results/README.md)。

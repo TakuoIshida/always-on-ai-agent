@@ -24,6 +24,8 @@
     "LLM_OPENROUTER_MODEL": "google/gemma-4-26b-a4b-it:free",
     // 提供元 1 つあたりの時間切れ（秒）。
     "LLM_TIMEOUT_SECONDS": "30",
+    // OpenRouter に思考の指定を送るか。"omit"（送らない）/ "send"。根拠は docs/llm.md。
+    "LLM_OPENROUTER_REASONING": "omit",
     // 通知の送信先（ntfy）のサーバー。トピック名は Secret の NTFY_TOPIC に入れる。
     "NTFY_SERVER_URL": "https://ntfy.sh",
     // Google カレンダーの巡回（src/calendar/）。読むカレンダーの ID と、先読みする日数（1〜31）。
