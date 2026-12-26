@@ -4,3 +4,6 @@
 
 # OpenRouter のキー（src/llm/）。空なら OpenRouter を呼ばない。
 OPENROUTER_API_KEY=
+
+# 管理用の受け口（/admin/*）のトークン（src/admin/）。空なら管理用の受け口をすべて拒む。
+ADMIN_TOKEN=

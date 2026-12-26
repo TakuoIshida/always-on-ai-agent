@@ -8,7 +8,7 @@ Cloudflare Agents SDK の Agent 1 個（Durable Object）が常駐し、15 分�
 
 ```
 src/
-  index.ts              Worker の入口。GET /health で Agent を起こす
+  index.ts              Worker の入口。GET /health（固定の応答）と、管理用の受け口（/admin/*）
   agent.ts              Agent のクラス（薄く保つ。機能は src/<機能>/ に置く）
   log.ts                構造化ログ（JSON 1 行）
   db/
@@ -23,6 +23,8 @@ src/
     step.ts             巡回のたびに受信箱を処理する PatrolStep
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
+  admin/                管理用の受け口の認証（ADMIN_TOKEN）と一覧
+  runlog/               実行の記録（巡回・LLM の呼び出し）、停止スイッチ、集計
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -116,6 +118,86 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 - `LLM_PROVIDERS` を `"workers-ai"` にすると、OpenRouter には何も送らない。
 - 切り替えの表、JSON の読み方、OpenRouter の確認手順は [docs/llm.md](docs/llm.md)。
 
+## 実行の記録と停止（管理用の受け口）
+
+> **未配線。** いま動くのは認証・`GET /health`・`POST /admin/wake` まで。記録・停止・`/admin/status` は、マイグレーション 0003・0004 が main に入ったあとに 0005 を登録して配線する（本体とテストは `src/runlog/` と `test/runlog.test.ts` にある）。
+
+Agent の SQLite は `wrangler d1` で見られない。中身は、認証付きの受け口から見る。
+
+| 受け口               | 動き                                                                |
+| -------------------- | ------------------------------------------------------------------- |
+| `GET /health`        | 認証なし。Durable Object を呼ばず、`{"ok":true}` だけを返す         |
+| `POST /admin/wake`   | Agent を起こす（デプロイ直後に 1 回。マイグレーションと巡回の予約） |
+| `GET /admin/status`  | 直近 7 日の成功率・いちばん長い空白時間・停止中かどうか・LLM の集計 |
+| `POST /admin/pause`  | 巡回・LLM・通知をすべて止める                                       |
+| `POST /admin/resume` | 再開する                                                            |
+
+```sh
+# トークンは環境変数から渡す（値を履歴やファイルに書かない）。
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/status
+curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/pause
+```
+
+### 認証
+
+- Secret `ADMIN_TOKEN` を `Authorization: Bearer …` で受け取る。値は `openssl rand -hex 32` などで作る。
+- 比較は、両方を SHA-256 にしてから `crypto.subtle.timingSafeEqual` で行う（時間が一定）。
+- `ADMIN_TOKEN` が未設定・空のときは、`/admin/*` をすべて拒む。
+- 失敗の応答は、理由（未設定・ヘッダなし・値の違い・パスが無い）によらず同じ 401。
+- 認証は Worker の入口で行う。失敗した要求は Durable Object を呼ばない（Durable Object のリクエスト枠 10 万/日を使わせない）。Workers のリクエスト枠（10 万/日）は、認証の前に 1 回分使う。
+
+### 巡回の記録（`patrol_runs`）
+
+- 巡回 1 回につき 1 行。開始で入れ、終了で結果（`ok` / `failed` / `paused`）と step ごとの成否を書く。
+- エラーは例外の種類だけ（識別子の形でなければ `Error`）。本文は残さない。
+- 終了が書かれないまま 15 分（アラームの実時間の上限）を過ぎた行は、「途中で落ちた」（`aborted`）と数える。
+- 並行する 2 本の巡回は、それぞれ別の行になる。
+- 30 日より前の行は、巡回のたびに消す（`src/runlog/config.ts` の `retentionMs`）。
+
+### 停止スイッチ
+
+- 状態は Agent の SQLite（`control_state`）に持つ。再起動しても保たれ、デプロイし直さずに切り替えられる。
+- 停止中の巡回は step を 1 つも呼ばない。受信箱・送信箱・カレンダー・LLM はすべて step から呼ばれるので、これで止まる。巡回の途中で停止されたら、残りの step を呼ばない。
+- 停止中も巡回の行は `paused` として残る（空白時間と区別するため）。成功率には数えない。
+- 停止と再開は `control_events` とログ（`"event":"control"`）に残る。同じ状態への要求は何も書かない。
+- 巡回の外から動く処理（承認の受け口など）は、外へ何かする前に `isPaused(sql)`（`src/runlog/control.ts`）を確かめる。
+
+### `GET /admin/status` の読み方
+
+- `patrols.successRate`: `ok ÷（ok + failed + aborted）`。停止中と実行中は数えない。
+- `patrols.longestGap`: 巡回の開始と開始の間でいちばん長い空白。期間の両端（期間の始まり→最初の巡回、最後の巡回→いま）も数える。止まったままなら伸び続ける。
+- 期間は直近 7 日。記録を始めて 7 日たっていない間は、最初の記録から数える（`patrols.window`）。
+- 返すのは数・時刻・step の名前・例外の種類・モデル ID だけ。予定名・payload・トークンは含めない。
+
+### LLM の呼び出しの記録（`llm_calls`）
+
+`generateJson` の結果を、呼んだ側が 1 行で残す（判定の Issue で呼ぶ）。
+
+```ts
+const result = await generateJson(env, request);
+recordLlmCalls(storage.sql, result.attempts, Date.now());
+```
+
+- 提供元 1 つを 1 回試すごとに 1 行（提供元・モデル・失敗の種類・所要時間）。プロンプトと応答は残さない。
+- 集計は日本時間の 1 日ごと・提供元ごと（回数・成功・失敗・失敗の種類）。キーが無く送らなかった分（`not_configured`）は `notSent` に分け、回数に数えない。
+- 使用量は実測ではなく「送った回数 × 1 回あたりの見積もり」。失敗した呼び出しも数える（多めに見る）。
+  - Workers AI: 入力 2,000・出力 300 トークンと仮定。Gemma 4 26B は 100 万トークンあたり入力 9,091・出力 27,273 Neurons（[Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/)、2026-12-27 に確認）。2,000 × 9,091 ÷ 100 万 + 300 × 27,273 ÷ 100 万 ≒ 26.4 Neurons/回。無料枠 1 万 Neurons/日で約 379 回。
+  - OpenRouter: 1 回 = 1 リクエスト。無料枠 50 回/日。
+  - モデルを変えたら `src/runlog/config.ts` の単価を足す。単価を知らないモデルは見積もりを出さない（`null`）。
+- Workers AI の枠は 00:00 UTC（日本時間 9:00）に戻る。集計は日本時間の 1 日なので、境目が 9 時間ずれる。
+
+### 書き込みの行数（概算）
+
+無料枠は 10 万行/日。1 文あたりの行数は手元の実測（索引と `AUTOINCREMENT` の分を含む。削除は実測 1 行を多めに 2 行と見る）。
+
+| 書き込み                                     | 行数/回 | 回数/日         | 行/日 |
+| -------------------------------------------- | ------- | --------------- | ----- |
+| 巡回の記録（開始 3・終了 1・古い行の削除 2） | 6       | 96              | 576   |
+| LLM の呼び出し（記録 3・古い行の削除 2）     | 5       | 429（379 + 50） | 2,145 |
+| 停止・再開                                   | 4       | 数回            | 数十  |
+
+合計は約 2,800 行/日（枠の約 3 %）。保存する行は、巡回 2,880 行と LLM 最大 12,870 行（30 日分）まで。
+
 ## マイグレーション（Agent 内蔵の SQLite）
 
 Agent は起動のたびに、未適用の分だけを番号順に流す。適用した番号は `schema_migrations` に残る。ローカルも本番も同じ仕組みで、デプロイして Agent が次に起動したときに本番へ反映される。
@@ -138,7 +220,7 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - ローカル: `.dev.vars.example` を `.dev.vars` にコピーして値を入れる（`.dev.vars` は `.gitignore` 済み）。
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
-いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
+いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）と `ADMIN_TOKEN`（管理用の受け口。無ければ `/admin/*` をすべて拒む）。
 
 ## デプロイ
 
@@ -146,7 +228,13 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 2. `pnpm check` と `pnpm deploy:dry-run` が通ることを確かめる。
 3. Secrets を登録する（上の「Secrets」）。
 4. `pnpm run deploy`
-5. `curl https://<デプロイ先>/health` を 1 回呼ぶ。Agent が起動し、マイグレーションと巡回の予約が行われる。以降はアラームで 15 分ごとに起きる。
+5. Agent を 1 回起こす。マイグレーションと巡回の予約が行われ、以降はアラームで 15 分ごとに起きる。
+
+   ```sh
+   # ADMIN_TOKEN は、手順 3 で登録した値を環境変数に入れておく。
+   curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/wake
+   ```
+
 6. `pnpm exec wrangler tail` か、ダッシュボードの Workers Logs で `"event":"patrol"` の行を確かめる。
 
-`GET /health` は認証なしで Agent を起こす。返すのは `{"ok":true}` だけ。
+`GET /health` は認証なしで `{"ok":true}` だけを返す。Agent（Durable Object）は起こさない。公開 URL を叩かれ続けても、Durable Object のリクエスト枠を使わない。

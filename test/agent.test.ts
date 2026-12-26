@@ -90,13 +90,10 @@ describe("巡回", () => {
 });
 
 describe("fetch", () => {
-  it("GET /health は Agent を起こして ok を返す", async () => {
+  it("GET /health は固定の応答を返す", async () => {
     const response = await exports.default.fetch("https://example.com/health");
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
-
-    const { schedules } = await snapshot(await getAgentByName(env.AlwaysOnAgent, "main"));
-    expect(schedules).toHaveLength(1);
   });
 
   it("ほかのパスは 404", async () => {
