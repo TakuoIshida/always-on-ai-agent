@@ -9,6 +9,12 @@ export type LlmConfig = {
   timeoutMs: number;
 };
 
+/**
+ * 時間切れの上限（秒）。巡回のアラームは 1 回 15 分までで、提供元は 2 つある。
+ * 上限が無いと、大きすぎる値で setTimeout があふれ、すぐ時間切れになる。
+ */
+export const MAX_TIMEOUT_SECONDS = 600;
+
 function isProviderName(value: string): value is LlmProviderName {
   return (LLM_PROVIDER_NAMES as readonly string[]).includes(value);
 }
@@ -35,7 +41,11 @@ export function readLlmConfig(env: LlmEnv): LlmConfig | null {
   }
 
   const timeoutSeconds = Number(env.LLM_TIMEOUT_SECONDS);
-  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+  if (
+    !Number.isFinite(timeoutSeconds) ||
+    timeoutSeconds <= 0 ||
+    timeoutSeconds > MAX_TIMEOUT_SECONDS
+  ) {
     return null;
   }
 

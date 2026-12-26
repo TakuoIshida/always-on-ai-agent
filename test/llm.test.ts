@@ -139,6 +139,8 @@ describe("設定での切り替え（完了条件 1）", () => {
     ["同じ提供元が 2 回", { LLM_PROVIDERS: "openrouter,openrouter" }],
     ["時間切れが数でない", { LLM_TIMEOUT_SECONDS: "abc" }],
     ["時間切れが 0", { LLM_TIMEOUT_SECONDS: "0" }],
+    ["時間切れが上限（600 秒）を超える", { LLM_TIMEOUT_SECONDS: "601" }],
+    ["時間切れが setTimeout をあふれさせる大きさ", { LLM_TIMEOUT_SECONDS: "2147484" }],
   ])("設定が読めない（%s）ときは、どこも呼ばずに config で失敗する", async (_name, overrides) => {
     silenceLog();
     const fetchSpy = mockFetch(() => Response.json(chat('{"notify":false}')));

@@ -93,7 +93,7 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - ローカル: `.dev.vars.example` を `.dev.vars` にコピーして値を入れる（`.dev.vars` は `.gitignore` 済み）。
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
-いまは Secrets を使う機能が無い。
+いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
 
 ## デプロイ
 

@@ -62,7 +62,7 @@ if (result.ok) {
 
 - Secret: `OPENROUTER_API_KEY`。無ければ OpenRouter を呼ばず、`not_configured` にする。
 - **OpenRouter に何も送らない設定**: `LLM_PROVIDERS` を `"workers-ai"` にする。切り替えは起きなくなる。
-- 順番が空、知らない名前、同じ名前の重複、時間切れが正の数でないときは、どこも呼ばずに `config` で失敗する。既定値で埋めない（意図しない送信先に送らないため）。
+- 順番が空、知らない名前、同じ名前の重複、時間切れが正の数でない・600 秒を超えるときは、どこも呼ばずに `config` で失敗する。既定値で埋めない（意図しない送信先に送らないため）。
 - `wrangler.jsonc` を変えたら `pnpm typecheck` を流し直す。
 - `ai` binding はローカルでも Cloudflare に接続する。テストは偽物の binding を渡すので、接続しない。
 
@@ -121,13 +121,14 @@ curl -sS https://openrouter.ai/api/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "google/gemma-4-26b-a4b-it:free",
-    "messages": [{ "role": "user", "content": "Reply with the JSON {\\"ok\\":true} only." }],
+    "messages": [{ "role": "user", "content": "Reply with the JSON {\"ok\":true} only." }],
     "response_format": { "type": "json_object" },
     "provider": { "data_collection": "deny" }
   }'
 ```
 
 - `choices[0].message.content` が返る: このモデルは `deny` で使える。応答の `provider` に、回された提供元の名前が入る。
+- 400（リクエスト不正）が返る: 手順側の誤り（本文の JSON が壊れているなど）。`deny` の判定には使わない。本文を直して流し直す。
 - 404 / 503 などのエラーが返る: `deny` では使えない。`LLM_OPENROUTER_MODEL` をほかの無料モデル（公開の一覧で `pricing` が 0 のもの）に変えて、同じ手順を繰り返す。
 - どの無料モデルも通らない: `LLM_PROVIDERS` を `"workers-ai"` にして、OpenRouter への送信を止める。扱いを決め直す。
 - 1 回の確認で、50 回/日の枠を 1 回使う。
