@@ -1,0 +1,13 @@
+import type { PatrolContext } from "../patrol/run";
+import type { InboxEvent } from "./store";
+
+/** 出来事 1 件の処理。例外を投げると失敗として数え、次の巡回でやり直す。 */
+export type InboxHandler = (event: InboxEvent, context: PatrolContext) => void | Promise<void>;
+
+export type InboxHandlers = Record<string, InboxHandler>;
+
+/**
+ * 出来事の種類ごとの処理。種類を足すときは、ここに 1 行足す（例: `"calendar.changed": handleCalendarChanged,`）。
+ * 登録していない種類の出来事は、未処理のまま残る。
+ */
+export const inboxHandlers: InboxHandlers = {};

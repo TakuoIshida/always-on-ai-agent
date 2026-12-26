@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import { migrations } from "../src/db/migrations";
 import { PATROL_INTERVAL_SECONDS } from "../src/patrol/run";
+import { patrolSteps } from "../src/patrol/steps";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -69,7 +70,7 @@ describe("巡回", () => {
 
     const lines = patrolLogs(log);
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toMatchObject({ event: "patrol", steps: 0, failed: [] });
+    expect(lines[0]).toMatchObject({ event: "patrol", steps: patrolSteps.length, failed: [] });
     expect(Number.isNaN(Date.parse(String(lines[0]?.at)))).toBe(false);
   });
 
