@@ -13,3 +13,6 @@ NTFY_TOPIC=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 GOOGLE_REFRESH_TOKEN=
+
+# 管理用の受け口（/admin/*）のトークン（src/admin/）。空なら管理用の受け口をすべて拒む。
+ADMIN_TOKEN=

@@ -1,3 +1,4 @@
+import { safeErrorName } from "../inbox/step";
 import { logEvent } from "../log";
 
 export const PATROL_INTERVAL_SECONDS = 15 * 60;
@@ -27,7 +28,7 @@ export async function runPatrol(
     try {
       await step.run(context);
     } catch (error) {
-      failed.push({ step: step.name, error: error instanceof Error ? error.name : "unknown" });
+      failed.push({ step: step.name, error: safeErrorName(error) });
     }
   }
   logEvent("patrol", {
