@@ -24,6 +24,7 @@ src/
     config.ts           失敗回数・件数・時間の上限
   llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
   outbox/               送信箱。通知を貯めてから ntfy に送る
+  approval/             承認。提案・署名付き URL・承認 / 却下の受け口・準備タスクの登録
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -160,6 +161,51 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 { "event": "outbox", "id": 1, "status": "pending", "error": "http_5xx", "attempts": 1 }
 ```
 
+## 承認（`src/approval/`）
+
+準備タスクの提案を作り、通知のボタンから承認 / 却下を受け取り、承認されたら準備タスクを Agent の SQLite に登録する。
+
+> **未配線。** マイグレーション 0006 は、0004・0005 が main に入るまで一覧に登録していない。受信箱の処理の登録、入口の経路、巡回の送信箱へのボタンの組み込みも、そのときに足す。
+
+呼び出し側が使う関数:
+
+| 関数                                                     | 役目                                                                                               |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `createProposal(storage, input, now)`                    | 提案を作る。同じ予定の同じ版（`updated`）には 1 件だけ。作ると、同じ予定の古い返答待ちの提案は無効 |
+| `invalidateProposalsForEvent(storage, eventId, now)`     | 予定の変更・削除で呼ぶ。その予定の返答待ちの提案を無効にする                                       |
+| `enqueueNotification(storage, { ..., proposalId }, now)` | 提案の ID を渡すと、送るときに「詳細を見る」「承認」「却下」のボタンを付ける                       |
+
+- 提案 1 件 = 準備タスク 1 件（中身は案の配列）。提案の ID は乱数（UUID）。
+- ボタンの URL は `/approval/<提案の ID>/<操作>?exp=<期限>&sig=<署名>`。送る直前に作り、SQLite に置かない。
+- 署名は HMAC-SHA-256。対象は提案の ID・操作（`view` / `approve` / `reject`）・期限（予定の開始時刻）。別の提案・別の操作・別の期限には使い回せない。
+- 通知の文面とボタンの文言は固定。予定名・時刻は通知に書かず、「詳細を見る」で開く。
+
+受け口（`handleApprovalRequest`）:
+
+| 決まり       | 内容                                                                                                               |
+| ------------ | ------------------------------------------------------------------------------------------------------------------ |
+| 確認の場所   | 形・メソッド・署名・期限は Worker の入口で確かめる。通った要求だけ Agent（Durable Object）を呼ぶ                   |
+| メソッド     | 「詳細を見る」は GET、承認・却下は POST だけ（ntfy の http ボタンの既定は POST）                                   |
+| 失敗の応答   | 理由を区別しない固定の文（403）。Agent の呼び出しが失敗したときだけ 503                                            |
+| 詳細のページ | 予定名と案は HTML としてエスケープする。`Content-Security-Policy: default-src 'none'` と `Cache-Control: no-store` |
+| 返答         | 受け口は受信箱に `approval.responded`（`dedupeKey` は提案の ID）を入れるだけ。登録は次の巡回（最長 15 分後）の処理 |
+| 1 件だけ     | 最初の返答だけが有効。2 回目の承認、承認のあとの却下は何も変えない。処理をやり直しても、準備タスクは 1 件のまま    |
+| 期限・変更   | 予定の開始後と、予定が変わって無効になった提案は、受け口でも受信箱の処理でも拒む。「詳細を見る」も中身を出さない   |
+
+状態（`proposals.status`）: `pending`（返答待ち）→ `approved` / `rejected` / `invalidated`（予定が変わった）/ `expired`（予定が始まった）。
+
+設定:
+
+- `APPROVAL_SIGNING_KEY`（Secret）: 署名の鍵。32 文字以上の乱数（例: `openssl rand -base64 48`）。無い・短いあいだは、ボタンを付けず、受け口はすべて拒む。
+- `PUBLIC_BASE_URL`（`wrangler.jsonc` の `vars`）: この Worker の公開 URL の土台。https だけ。空ならボタンを付けない。
+- 鍵を替えると、送信済みの通知のボタンは使えなくなる。
+
+ログは提案の ID・操作・結果の種類だけ。予定名・案・署名・要求の URL は出さない。
+
+```json
+{ "event": "approval", "proposalId": "…", "action": "approve", "result": "registered" }
+```
+
 ## マイグレーション（Agent 内蔵の SQLite）
 
 Agent は起動のたびに、未適用の分だけを番号順に流す。適用した番号は `schema_migrations` に残る。ローカルも本番も同じ仕組みで、デプロイして Agent が次に起動したときに本番へ反映される。
@@ -185,6 +231,8 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
 
 通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
+
+承認には `APPROVAL_SIGNING_KEY`（署名の鍵。無ければ通知にボタンを付けず、承認の受け口はすべて拒む）を使う。
 
 ## デプロイ
 

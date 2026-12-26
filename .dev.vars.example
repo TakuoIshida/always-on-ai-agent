@@ -8,3 +8,7 @@ OPENROUTER_API_KEY=
 # ntfy のトピック名（src/outbox/）。知っている人は通知を読めるので、推測されにくい長い乱数にする。
 # 空なら通知を送らず、送信箱に貯めたままにする。
 NTFY_TOPIC=
+
+# 承認・却下の URL に付ける署名の鍵（src/approval/）。32 文字以上の乱数にする（例: `openssl rand -base64 48`）。
+# 空なら通知にボタンを付けず、承認の受け口はすべて拒む。
+APPROVAL_SIGNING_KEY=

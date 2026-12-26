@@ -24,5 +24,8 @@
     "LLM_TIMEOUT_SECONDS": "30",
     // 通知の送信先（ntfy）のサーバー。トピック名は Secret の NTFY_TOPIC に入れる。
     "NTFY_SERVER_URL": "https://ntfy.sh",
+    // この Worker の公開 URL の土台（例: https://<名前>.<サブドメイン>.workers.dev）。
+    // 通知のボタン（承認・却下・詳細）の行き先に使う。空ならボタンを付けない。
+    "PUBLIC_BASE_URL": "",
   },
 }
