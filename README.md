@@ -22,6 +22,7 @@ src/
     handlers.ts         出来事の種類ごとの処理の一覧
     step.ts             巡回のたびに受信箱を処理する PatrolStep
     config.ts           失敗回数・件数・時間の上限
+  llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -105,6 +106,16 @@ pnpm install
 - `failed` と `done` の出来事は消さない（消す処理はまだ無い）。巡回の問い合わせは、未処理と処理中だけの索引（`inbox_events_open`）を `INDEXED BY` で指定して読む。完了・失敗が溜まっても読む行数は増えない（実測: 完了・失敗 500 件で、未処理 0 件なら 1 行、2 件なら 2 行。テストで上限を置いている）。
 - 1 件の書き込みは実測で 7 行（入れる 4 行、取る 2 行、結果を書く 1 行。索引を含む）。同じ出来事をもう一度入れたときも 1 行と数えられる。失敗してやり直すと、1 回ごとに取る・結果を書くの分が増える。
 
+## LLM
+
+LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけから呼ぶ。検証済みの値か、失敗の種類を返す。例外は投げない。
+
+- 提供元の順番・モデル ID・時間切れは `wrangler.jsonc` の `vars`（`LLM_*`）で変える。
+- 前の提供元が上限到達（429）・エラー・時間切れのとき、次の提供元に切り替える。応答の形が違うときは切り替えない。
+- OpenRouter には常に `data_collection: "deny"` を付ける。Secret `OPENROUTER_API_KEY` が無ければ送らない。
+- `LLM_PROVIDERS` を `"workers-ai"` にすると、OpenRouter には何も送らない。
+- 切り替えの表、JSON の読み方、OpenRouter の確認手順は [docs/llm.md](docs/llm.md)。
+
 ## マイグレーション（Agent 内蔵の SQLite）
 
 Agent は起動のたびに、未適用の分だけを番号順に流す。適用した番号は `schema_migrations` に残る。ローカルも本番も同じ仕組みで、デプロイして Agent が次に起動したときに本番へ反映される。
@@ -127,7 +138,7 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - ローカル: `.dev.vars.example` を `.dev.vars` にコピーして値を入れる（`.dev.vars` は `.gitignore` 済み）。
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
-いまは Secrets を使う機能が無い。
+いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）。
 
 ## デプロイ
 
