@@ -1,0 +1,8 @@
+# このリポジトリを pnpm の root にする（親ディレクトリの workspace に巻き込まれないため）。
+packages:
+  - "."
+
+# vitest-plugin は @vitest/* を node_modules の直下から探す。
+# 直下に無いと、親ディレクトリにある別の版を拾ってテストが起動しない。
+publicHoistPattern:
+  - "@vitest/*"
