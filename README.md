@@ -8,7 +8,7 @@ Cloudflare Agents SDK の Agent 1 個（Durable Object）が常駐し、15 分�
 
 ```
 src/
-  index.ts              Worker の入口。GET /health（固定の応答）と、管理用の受け口（/admin/*）
+  index.ts              Worker の入口。GET /health（固定の応答）、管理用の受け口（/admin/*）、承認の受け口（/approval/*）
   agent.ts              Agent のクラス（薄く保つ。機能は src/<機能>/ に置く）
   log.ts                構造化ログ（JSON 1 行）
   db/
@@ -27,6 +27,7 @@ src/
   calendar/             Google カレンダーの巡回（変化だけを受信箱に入れる）。docs/google-calendar.md
   admin/                管理用の受け口の認証（ADMIN_TOKEN）と一覧
   runlog/               実行の記録（巡回・LLM の呼び出し）、停止スイッチ、集計
+  approval/             承認。提案・署名付き URL・承認 / 却下の受け口・準備タスクの登録
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -57,7 +58,7 @@ pnpm install
 
 - `pnpm typecheck` は、先に `wrangler types` で `worker-configuration.d.ts`（`Env` の型）を作る。`wrangler.jsonc` を変えたら流し直す。
 - `pnpm deploy` は pnpm 自身のコマンドなので、デプロイは `pnpm run deploy` と書く。
-- テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*` と `OPENROUTER_API_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
+- テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*`・`OPENROUTER_API_KEY`・`APPROVAL_SIGNING_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
 
 ## 定期実行
 
@@ -213,7 +214,7 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ�
 - 停止中の巡回は step を 1 つも呼ばない。受信箱・送信箱・カレンダー・LLM はすべて step から呼ばれるので、これで止まる。巡回の途中で停止されたら、残りの step を呼ばない。
 - 停止中も巡回の行は `paused` として残る（空白時間と区別するため）。成功率には数えない。
 - 停止と再開は `control_events` とログ（`"event":"control"`）に残る。同じ状態への要求は何も書かない。
-- 巡回の外から動く処理（承認の受け口など）は、外へ何かする前に `isPaused(sql)`（`src/runlog/control.ts`）を確かめる。
+- 巡回の外から動く処理は、外へ何かする前に `isPaused(sql)`（`src/runlog/control.ts`）を確かめる。承認の受け口は外へ何もせず、返答を受信箱に入れるだけなので、停止中も受け付ける（下の「承認」）。
 
 ### `GET /admin/status` の読み方
 
@@ -251,6 +252,56 @@ recordLlmCalls(storage.sql, result.attempts, Date.now());
 
 合計は約 2,800 行/日（枠の約 3 %）。保存する行は、巡回 2,880 行と LLM 最大 12,870 行（30 日分）まで。
 
+## 承認（`src/approval/`）
+
+準備タスクの提案を作り、通知のボタンから承認 / 却下を受け取り、承認されたら準備タスクを Agent の SQLite に登録する。
+
+呼び出し側が使う関数:
+
+| 関数                                                                    | 役目                                                                                                                                                     |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createProposal(storage, input, now)`                                   | 提案を作る。同じ予定の同じ版（`updated`）には 1 件だけ。作ると、同じ予定の古い返答待ちの提案は無効。戻り値の `status` で、返した提案が返答待ちかが分かる |
+| `invalidateProposalsForEvent(storage, eventId, now, { exceptVersion })` | 予定の削除や「準備は要らない」の判定で呼ぶ。その予定の返答待ちの提案を無効にする。`exceptVersion` の版は残す                                             |
+| `enqueueNotification(storage, { ..., proposalId }, now)`                | 提案の ID を渡すと、送るときに「詳細を見る」「承認」「却下」のボタンを付ける                                                                             |
+
+- 予定が変わって新しい版の提案を作る流れでは、`createProposal` だけを呼ぶ（古い版は `createProposal` が無効にする）。先に `invalidateProposalsForEvent` を呼ぶなら、`exceptVersion` に今の版を渡す。渡さないと、処理のやり直しで今の版の提案まで無効になる。
+- 提案 1 件 = 準備タスク 1 件（中身は案の配列）。提案の ID は乱数（UUID）。
+- ボタンの URL は `/approval/<提案の ID>/<操作>?exp=<期限>&sig=<署名>`。送る直前に作り、SQLite に置かない。
+- 署名は HMAC-SHA-256。対象は提案の ID・操作（`view` / `approve` / `reject`）・期限（予定の開始時刻）。別の提案・別の操作・別の期限には使い回せない。
+- 通知の文面とボタンの文言は固定。予定名・時刻は通知に書かず、「詳細を見る」で開く。
+
+受け口（`handleApprovalRequest`）:
+
+| 決まり       | 内容                                                                                                               |
+| ------------ | ------------------------------------------------------------------------------------------------------------------ |
+| 確認の場所   | 形・メソッド・署名・期限は Worker の入口で確かめる。通った要求だけ Agent（Durable Object）を呼ぶ                   |
+| メソッド     | 「詳細を見る」は GET、承認・却下は POST だけ（ntfy の http ボタンの既定は POST）                                   |
+| 失敗の応答   | 理由を区別しない固定の文（403）。Agent の呼び出しが失敗したときだけ 503                                            |
+| 詳細のページ | 予定名と案は HTML としてエスケープする。`Content-Security-Policy: default-src 'none'` と `Cache-Control: no-store` |
+| 返答         | 受け口は受信箱に `approval.responded`（`dedupeKey` は提案の ID）を入れるだけ。登録は次の巡回（最長 15 分後）の処理 |
+| 1 件だけ     | 最初の返答だけが有効。2 回目の承認、承認のあとの却下は何も変えない。処理をやり直しても、準備タスクは 1 件のまま    |
+| 期限・変更   | 予定の開始後と、予定が変わって無効になった提案は、受け口でも受信箱の処理でも拒む。「詳細を見る」も中身を出さない   |
+
+停止スイッチとの関係: 停止中も、受け口は返答を受け付けて受信箱に入れる（押した操作を失わないため。外へは何も送らない）。「詳細を見る」も見られる。準備タスクの登録と通知は巡回の step なので、停止中は止まる。登録は再開後の巡回で行い、そのときに期限と無効を確かめる（再開までに予定が始まっていたら登録しない）。
+
+状態（`proposals.status`）: `pending`（返答待ち）→ `approved` / `rejected` / `invalidated`（予定が変わった）/ `expired`（予定が始まった）。
+
+設定:
+
+- `APPROVAL_SIGNING_KEY`（Secret）: 署名の鍵。32 文字以上の乱数（例: `openssl rand -base64 48`）。無い・短いあいだは、ボタンを付けず、受け口はすべて拒む。
+- `PUBLIC_BASE_URL`（`wrangler.jsonc` の `vars`）: この Worker の公開 URL の土台。https だけ。空ならボタンを付けない。
+- 鍵を替えると、送信済みの通知のボタンは使えなくなる。
+
+ログ:
+
+- 自分で出すログは、提案の ID・操作・結果の種類だけ。予定名・案・署名・鍵・要求の URL は出さない。
+- 要求ごとのログ（Workers Logs の invocation log）とトレースには、Cloudflare が要求の URL を残す。署名と期限はクエリにあるので、`wrangler.jsonc` の `observability.redact_query_string: true` でクエリ文字列を消す。**この設定を外さない。** 実際のログで消えていることは、デプロイ後に人が確かめる。
+- パス（`/approval/<提案の ID>/<操作>`）は残る。提案の ID だけでは、署名が無いので何もできない。
+
+```json
+{ "event": "approval", "proposalId": "…", "action": "approve", "result": "registered" }
+```
+
 ## マイグレーション（Agent 内蔵の SQLite）
 
 Agent は起動のたびに、未適用の分だけを番号順に流す。適用した番号は `schema_migrations` に残る。ローカルも本番も同じ仕組みで、デプロイして Agent が次に起動したときに本番へ反映される。
@@ -278,6 +329,8 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
 
 Google カレンダーの巡回は `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`・`GOOGLE_REFRESH_TOKEN` を使う（揃うまで Google を呼ばない）。
+
+承認には `APPROVAL_SIGNING_KEY`（署名の鍵。無ければ通知にボタンを付けず、承認の受け口はすべて拒む）を使う。
 
 ## デプロイ
 

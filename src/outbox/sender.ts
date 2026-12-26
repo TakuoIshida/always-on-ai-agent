@@ -9,7 +9,26 @@ export type OutboundNotification = {
   sequenceId: string;
   title: string;
   message: string;
+  /** 通知のボタン。3 個まで。無ければボタン無し。 */
+  actions?: NotificationAction[];
 };
+
+/**
+ * 通知のボタン（ntfy の Action buttons。https://docs.ntfy.sh/publish/#action-buttons）。
+ * - view: 押すと URL を開く。
+ * - http: 押すと HTTP リクエストを送る（method の既定は POST）。clear は、成功したら通知を消す。
+ */
+export type NotificationAction =
+  | { action: "view"; label: string; url: string; clear?: boolean }
+  | {
+      action: "http";
+      label: string;
+      url: string;
+      method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+      headers?: Record<string, string>;
+      body?: string;
+      clear?: boolean;
+    };
 
 /** 失敗の種類。ログにはこれだけを出す（応答の本文や URL は出さない）。 */
 export type SendFailure = "network" | "timeout" | "http_4xx" | "http_5xx";

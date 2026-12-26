@@ -1,6 +1,6 @@
 import { logEvent } from "../log";
 import { isNotificationKind, messageFor, type NotificationKind } from "./messages";
-import type { NotificationSender } from "./sender";
+import type { NotificationAction, NotificationSender } from "./sender";
 import { isQuietHours, startOfJstDay } from "./time";
 
 /** 1 日（日本時間の 0 時区切り）に送る通知の上限。 */
@@ -28,7 +28,18 @@ export type EnqueueInput = {
   eventStartsAt: Date;
   /** 文面の種類。文字列そのものは受け取らない。 */
   kind: NotificationKind;
+  /**
+   * 承認を求める提案の ID（src/approval/）。あれば、送るときに「詳細を見る」「承認」「却下」の
+   * ボタンを付ける。無ければボタン無し。マイグレーション 0006（outbox.proposal_id）が要る。
+   */
+  proposalId?: string;
 };
+
+/**
+ * 通知 1 件に付けるボタンを返す。送る直前に呼ぶ（署名付き URL を貯めない）。
+ * 付けないときは undefined。
+ */
+export type ActionsFor = (outboxId: number, now: Date) => Promise<NotificationAction[] | undefined>;
 
 /** 通知を送信箱に貯める。送るのは、次の巡回の flushOutbox。 */
 export function enqueueNotification(
@@ -39,10 +50,14 @@ export function enqueueNotification(
   const startsAt = input.eventStartsAt.getTime();
   if (Number.isNaN(startsAt)) throw new RangeError("eventStartsAt が日時でない");
 
+  // 提案の ID の列は、渡されたときだけ書く（渡さない呼び出しは、いままでと同じ SQL）。
+  const withProposal = input.proposalId !== undefined;
   const inserted = storage.sql
     .exec<{ id: number }>(
-      `INSERT INTO outbox (dedupe_key, sequence_id, kind, event_starts_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO outbox (dedupe_key, sequence_id, kind, event_starts_at, created_at, updated_at${
+        withProposal ? ", proposal_id" : ""
+      })
+       VALUES (?, ?, ?, ?, ?, ?${withProposal ? ", ?" : ""})
        ON CONFLICT (dedupe_key) DO NOTHING
        RETURNING id`,
       input.dedupeKey,
@@ -51,6 +66,7 @@ export function enqueueNotification(
       startsAt,
       now.getTime(),
       now.getTime(),
+      ...(withProposal ? [input.proposalId] : []),
     )
     .toArray();
   const created = inserted[0];
@@ -137,7 +153,7 @@ function claim(
  * 巡回の前段（受信箱）や先の送信が長引いても、送る直前の時刻で判定するため。
  */
 export async function flushOutbox(
-  context: { storage: DurableObjectStorage; clock?: () => Date },
+  context: { storage: DurableObjectStorage; clock?: () => Date; actionsFor?: ActionsFor },
   sender: NotificationSender | undefined,
 ): Promise<void> {
   const sql = context.storage.sql;
@@ -170,8 +186,15 @@ export async function flushOutbox(
     const claimed = claim(sql, id, now);
     if (!claimed) continue;
 
+    // ボタンは送る直前に作る。作れなければ、ボタン無しで送る。
+    const actions = await context.actionsFor?.(id, now).catch(() => undefined);
+
     const result = isNotificationKind(claimed.kind)
-      ? await sender.send({ sequenceId: claimed.sequence_id, ...messageFor(claimed.kind) })
+      ? await sender.send({
+          sequenceId: claimed.sequence_id,
+          ...messageFor(claimed.kind),
+          ...(actions?.length ? { actions } : {}),
+        })
       : ({ ok: false, reason: "unknown_kind" } as const);
 
     if (result.ok) {

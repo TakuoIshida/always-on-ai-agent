@@ -1166,7 +1166,8 @@ describe("配線した状態（Agent の巡回）", () => {
       .map((row) => ({ outcome: row.outcome, steps: JSON.parse(row.steps ?? "[]") as unknown }));
 
   it("0005 が一覧に入り、calendarStep が受信箱の前で呼ばれる", () => {
-    expect(migrations.at(-1)).toBe(m0005);
+    // 0005 は 5 番目（あとに 0006 以降が続く）。
+    expect(migrations[4]).toBe(m0005);
     expect(patrolSteps.map((step) => step.name)).toEqual(["calendar", "inbox", "outbox"]);
     expect(Object.keys(inboxHandlers)).not.toContain(CALENDAR_EVENT_CHANGED);
   });

@@ -13,6 +13,8 @@ const BLANKED = [
   "GOOGLE_CLIENT_SECRET",
   "GOOGLE_REFRESH_TOKEN",
   "OPENROUTER_API_KEY",
+  "APPROVAL_SIGNING_KEY",
+  "PUBLIC_BASE_URL",
 ] as const;
 
 // `.dev.vars` に本物の Secrets があっても、テストが外へ接続しないことの守り。

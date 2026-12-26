@@ -19,6 +19,10 @@ export default defineConfig({
           GOOGLE_CLIENT_SECRET: "",
           GOOGLE_REFRESH_TOKEN: "",
           OPENROUTER_API_KEY: "",
+          // 承認（src/approval/）。既定は空（通知にボタンを付けず、受け口はすべて拒む）。
+          // ボタンと受け口のテストは、架空の値を入れた env を直に渡す。
+          APPROVAL_SIGNING_KEY: "",
+          PUBLIC_BASE_URL: "",
         },
       },
     }),

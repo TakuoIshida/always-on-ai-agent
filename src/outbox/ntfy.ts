@@ -28,6 +28,7 @@ export function createNtfySender(config: NtfyConfig): NotificationSender {
             title: notification.title,
             message: notification.message,
             sequence_id: notification.sequenceId,
+            ...(notification.actions?.length ? { actions: notification.actions } : {}),
           }),
           signal: AbortSignal.timeout(NTFY_TIMEOUT_MS),
         });
