@@ -12,4 +12,15 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AlwaysOnAgent"] }],
   // console.log の構造化ログを Workers Logs に残す。
   "observability": { "enabled": true },
+  // LLM（src/llm/）。Workers AI は無料枠の 1 万 Neurons/日 だけを使う。
+  "ai": { "binding": "AI" },
+  "vars": {
+    // 試す順。前が上限到達・エラー・時間切れのとき、次に切り替える。
+    // "workers-ai" だけにすると、OpenRouter に何も送らない（切り替えなし）。
+    "LLM_PROVIDERS": "workers-ai,openrouter",
+    "LLM_WORKERS_AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "LLM_OPENROUTER_MODEL": "google/gemma-4-26b-a4b-it:free",
+    // 提供元 1 つあたりの時間切れ（秒）。
+    "LLM_TIMEOUT_SECONDS": "30",
+  },
 }

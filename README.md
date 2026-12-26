@@ -17,6 +17,7 @@ src/
   patrol/
     run.ts              巡回 1 回の実行とログ
     steps.ts            巡回で呼ぶ処理の一覧
+  llm/                  LLM の切り替え層（Workers AI / OpenRouter）。docs/llm.md
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題
 docs/free-tier.md       無料枠の数字と計算
@@ -59,6 +60,16 @@ pnpm install
 
 - 巡回に処理を足すときは、`src/<機能>/` に `PatrolStep` を作り、`src/patrol/steps.ts` の配列に 1 行足す。
 - ある処理が失敗しても残りは続ける。失敗した処理の名前と例外の種類だけを `failed` に残す（例外の本文は出さない）。
+
+## LLM
+
+LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけから呼ぶ。検証済みの値か、失敗の種類を返す。例外は投げない。
+
+- 提供元の順番・モデル ID・時間切れは `wrangler.jsonc` の `vars`（`LLM_*`）で変える。
+- 前の提供元が上限到達（429）・エラー・時間切れのとき、次の提供元に切り替える。応答の形が違うときは切り替えない。
+- OpenRouter には常に `data_collection: "deny"` を付ける。Secret `OPENROUTER_API_KEY` が無ければ送らない。
+- `LLM_PROVIDERS` を `"workers-ai"` にすると、OpenRouter には何も送らない。
+- 切り替えの表、JSON の読み方、OpenRouter の確認手順は [docs/llm.md](docs/llm.md)。
 
 ## マイグレーション（Agent 内蔵の SQLite）
 
