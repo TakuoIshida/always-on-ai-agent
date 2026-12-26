@@ -53,18 +53,70 @@ if (result.ok) {
 
 ## 設定（`wrangler.jsonc` の `vars`）
 
-| 名前                   | 既定                             | 意味                                                |
-| ---------------------- | -------------------------------- | --------------------------------------------------- |
-| `LLM_PROVIDERS`        | `workers-ai,openrouter`          | 試す順（カンマ区切り）。`workers-ai` / `openrouter` |
-| `LLM_WORKERS_AI_MODEL` | `@cf/google/gemma-4-26b-a4b-it`  | Workers AI のモデル ID                              |
-| `LLM_OPENROUTER_MODEL` | `google/gemma-4-26b-a4b-it:free` | OpenRouter のモデル ID                              |
-| `LLM_TIMEOUT_SECONDS`  | `30`                             | 提供元 1 つあたりの時間切れ（秒）                   |
+| 名前                       | 既定                             | 意味                                                                                |
+| -------------------------- | -------------------------------- | ----------------------------------------------------------------------------------- |
+| `LLM_PROVIDERS`            | `workers-ai,openrouter`          | 試す順（カンマ区切り）。`workers-ai` / `openrouter`                                 |
+| `LLM_WORKERS_AI_MODEL`     | `@cf/google/gemma-4-26b-a4b-it`  | Workers AI のモデル ID                                                              |
+| `LLM_OPENROUTER_MODEL`     | `google/gemma-4-26b-a4b-it:free` | OpenRouter のモデル ID                                                              |
+| `LLM_TIMEOUT_SECONDS`      | `30`                             | 提供元 1 つあたりの時間切れ（秒）                                                   |
+| `LLM_OPENROUTER_REASONING` | `omit`                           | OpenRouter に思考の指定を送るか。`omit` / `send`（下の「OpenRouter と思考の指定」） |
 
 - Secret: `OPENROUTER_API_KEY`。無ければ OpenRouter を呼ばず、`not_configured` にする。
 - **OpenRouter に何も送らない設定**: `LLM_PROVIDERS` を `"workers-ai"` にする。切り替えは起きなくなる。
-- 順番が空、知らない名前、同じ名前の重複、時間切れが正の数でない・600 秒を超えるときは、どこも呼ばずに `config` で失敗する。既定値で埋めない（意図しない送信先に送らないため）。
+- 順番が空、知らない名前、同じ名前の重複、時間切れが正の数でない・600 秒を超える、`LLM_OPENROUTER_REASONING` が知らない値のときは、どこも呼ばずに `config` で失敗する。既定値で埋めない（意図しない送信先に送らないため）。
 - `wrangler.jsonc` を変えたら `pnpm typecheck` を流し直す。
 - `ai` binding はローカルでも Cloudflare に接続する。テストは偽物の binding を渡すので、接続しない。
+
+## 呼び出しごとの調整（`options`）
+
+`generateJson(env, { prompt, validate, options })` の `options` で渡す。指定しない項目は送らない（提供元の既定のまま）。
+
+| `options`         | Workers AI                             | OpenRouter                                                     |
+| ----------------- | -------------------------------------- | -------------------------------------------------------------- |
+| `maxOutputTokens` | `max_completion_tokens`                | `max_tokens`                                                   |
+| `thinking`        | `chat_template_kwargs.enable_thinking` | `reasoning`（`LLM_OPENROUTER_REASONING` が `send` のときだけ） |
+| `temperature`     | `temperature`                          | `temperature`                                                  |
+
+確かめたこと（2026-12-27。型定義と公式ドキュメント）:
+
+- Workers AI の出力の上限は `max_completion_tokens`。`max_tokens` は非推奨（[Gemma 4 26B のページ](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/)）。既定値は載っていない。
+- Gemma 4 26B と GLM-4.7-Flash は、思考（`chat_template_kwargs.enable_thinking`）が既定で有効。どちらも強さの段階（`reasoning_effort`）は無い（`wrangler types` の型定義の `@default true`）。
+- OpenRouter の `max_tokens` は、思考の分と見える出力を合わせた上限（[Parameters](https://openrouter.ai/docs/api/reference/parameters)）。
+- OpenRouter で思考を切る形として明記されているのは `reasoning: { effort: "none" }`。有効にするのは `reasoning: { enabled: true }`。思考を切れないモデルは `effort: "none"` を拒む（[Reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)）。
+
+判定（`src/judge/types.ts` の `judgeLlmOptions`）は、出力 300 トークン・思考なし・temperature 0 で呼ぶ。
+
+- 思考の分は出力として数えられる（出力は 100 万トークンあたり 27,273 Neurons）。思考を有効にしたまま出力を 300 に絞ると、JSON の途中で切れうる。
+- 出力 300 は、無料枠の見積もり（入力 2,000・出力 300）と同じ。準備タスクは 3 件・1 件 60 文字までなので、収まる見込み。
+
+### OpenRouter と思考の指定（`LLM_OPENROUTER_REASONING`）
+
+| 値             | OpenRouter に送るもの                                                                                      |
+| -------------- | ---------------------------------------------------------------------------------------------------------- |
+| `omit`（既定） | `reasoning` を送らない。「思考なし」を頼まれた呼び出しでは、`max_tokens` も送らない                        |
+| `send`         | 思考なしは `reasoning: { effort: "none" }`、思考ありは `reasoning: { enabled: true }`。`max_tokens` も送る |
+
+既定を `omit` にした根拠:
+
+- 無料のモデルが `effort: "none"` を受け付けるかは**未確認**。拒まれると、OpenRouter への呼び出しが毎回 `provider_error` になる。OpenRouter は Workers AI が失敗したときの切り替え先なので、Workers AI の障害時に判定が全部失敗する。
+- 送らなければ、拒まれる理由が無い。モデルの既定で思考が動くことはありうる。そのとき出力を 300 に絞ると答えが途中で切れうるので、`max_tokens` も送らない。
+- OpenRouter の無料枠は回数（50 回/日）で数える。出力の上限を外しても、枠の減り方は変わらない。応答は遅くなりうる（時間切れは `LLM_TIMEOUT_SECONDS`）。
+
+確かめ方（キーを持つ人が流す。50 回/日のうち 30 回を使う）:
+
+```sh
+EVAL_PROVIDER=openrouter EVAL_OPENROUTER_REASONING=send pnpm eval
+```
+
+- 答えが返る: 思考なしの指定が通る。`LLM_OPENROUTER_REASONING` を `send` にしてよい（`wrangler.jsonc` の `vars`）。
+- 「答えが返らなかった」が並ぶ（`provider_error`）: 拒まれている。`omit` のままにする。
+- どちらの値でも、正答率と JSON の崩れを `omit` の回と比べる。
+
+未確認（実接続していない）:
+
+- 思考を切ったときに、応答の `content` が JSON だけになるか。思考の有無で正答率がどう変わるか（`EVAL_THINKING` で比べられる。[evals/calendar-notify/README.md](../evals/calendar-notify/README.md)）。
+- 出力 300 トークンで、実際の応答が切れないか。切れた応答は `invalid_response` になる。
+- OpenRouter で思考なしの指定（`effort: "none"`）が通るか。`omit` のとき、無料の Gemma が既定で思考するか、応答が JSON だけになるか。
 
 ## 失敗の種類と切り替え
 
@@ -95,7 +147,7 @@ if (result.ok) {
 - [JSON モードのページ](https://developers.cloudflare.com/workers-ai/features/json-mode/)の対応モデルの一覧に、Gemma 4 26B は無い。
 - 一方、[Gemma 4 26B のページ](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/)と `wrangler types` の型定義では、入出力が OpenAI の chat completions と同じ形で、`response_format`（`json_object` / `json_schema`）を受け付ける。
 - そのため `json_object` を付けて送り、応答は自分で検証する。モデルが実際に JSON だけを返すかは**未確認**（実接続していない）。
-- `json_schema`（形まで縛る）は使っていない。判定の形が決まったあと（ISH-319）に足せる。
+- `json_schema`（形まで縛る）は使っていない。判定（ISH-319）は `json_object` のまま、応答を自分で検証している。モデルが `json_schema` を守るかを実接続で確かめてから足す。
 
 ## OpenRouter（`data_collection: "deny"`）
 

@@ -53,7 +53,7 @@ export async function generateJsonWith<T>(
   for (const provider of config.providers) {
     const model = config.models[provider];
     const startedAt = Date.now();
-    const outcome = await attempt(env, provider, model, config.timeoutMs, request);
+    const outcome = await attempt(env, provider, model, config, request);
     const durationMs = Date.now() - startedAt;
 
     if (outcome.ok) {
@@ -75,7 +75,7 @@ async function attempt<T>(
   env: Pick<LlmEnv, "AI" | "OPENROUTER_API_KEY">,
   provider: LlmProviderName,
   model: string,
-  timeoutMs: number,
+  config: LlmConfig,
   request: LlmRequest<T>,
 ): Promise<AttemptOutcome<T>> {
   const apiKey = env.OPENROUTER_API_KEY ?? "";
@@ -83,10 +83,17 @@ async function attempt<T>(
     return { ok: false, failure: "not_configured" };
   }
 
-  const outcome = await withTimeout(timeoutMs, (signal) =>
+  const outcome = await withTimeout(config.timeoutMs, (signal) =>
     provider === "workers-ai"
-      ? callWorkersAi(env.AI, model, request.prompt, signal)
-      : callOpenRouter(apiKey, model, request.prompt, signal),
+      ? callWorkersAi(env.AI, model, request.prompt, signal, request.options)
+      : callOpenRouter(
+          apiKey,
+          model,
+          request.prompt,
+          signal,
+          request.options,
+          config.openRouterReasoning ?? "omit",
+        ),
   );
   if (!outcome.ok) {
     return outcome;

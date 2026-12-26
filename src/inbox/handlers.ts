@@ -1,4 +1,7 @@
+import { createProposal, invalidateProposalsForEvent } from "../approval/proposals";
 import { APPROVAL_RESPONDED, handleApprovalResponded } from "../approval/respond";
+import { CALENDAR_EVENT_CHANGED } from "../calendar/types";
+import { createCalendarJudgeHandler } from "../judge/handler";
 import type { PatrolContext } from "../patrol/run";
 import type { InboxEvent } from "./store";
 
@@ -13,4 +16,8 @@ export type InboxHandlers = Record<string, InboxHandler>;
  */
 export const inboxHandlers: InboxHandlers = {
   [APPROVAL_RESPONDED]: handleApprovalResponded,
+  [CALENDAR_EVENT_CHANGED]: createCalendarJudgeHandler({
+    createProposal,
+    invalidateProposals: invalidateProposalsForEvent,
+  }),
 };

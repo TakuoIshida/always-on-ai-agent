@@ -1,4 +1,4 @@
-import type { LlmAiBinding, LlmFailureKind, LlmPrompt, ProviderOutcome } from "./types";
+import type { LlmAiBinding, LlmFailureKind, LlmOptions, LlmPrompt, ProviderOutcome } from "./types";
 import { toMessages } from "./messages";
 
 /**
@@ -30,18 +30,40 @@ export async function callWorkersAi(
   model: string,
   prompt: LlmPrompt,
   signal: AbortSignal,
+  options: LlmOptions = {},
 ): Promise<ProviderOutcome> {
   let output: unknown;
   try {
     output = await ai.run(
       model,
-      { messages: toMessages(prompt), response_format: { type: "json_object" } },
+      {
+        messages: toMessages(prompt),
+        response_format: { type: "json_object" },
+        ...workersAiOptions(options),
+      },
       { signal },
     );
   } catch (error) {
     return { ok: false, failure: classifyError(error) };
   }
   return readChatContent(output);
+}
+
+/**
+ * 呼び出しごとの調整を、Workers AI の項目名にする（wrangler types の型定義で確認）。
+ * - 出力の上限: `max_completion_tokens`（`max_tokens` は非推奨）
+ * - 思考: `chat_template_kwargs.enable_thinking`（Gemma 4 26B と GLM-4.7-Flash の既定は true）
+ */
+function workersAiOptions(options: LlmOptions): Record<string, unknown> {
+  return {
+    ...(options.maxOutputTokens === undefined
+      ? {}
+      : { max_completion_tokens: options.maxOutputTokens }),
+    ...(options.thinking === undefined
+      ? {}
+      : { chat_template_kwargs: { enable_thinking: options.thinking } }),
+    ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+  };
 }
 
 /** chat completions の形（choices[0].message.content）と、古い形（response）の両方から中身を取り出す。 */

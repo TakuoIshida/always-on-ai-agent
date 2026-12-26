@@ -130,6 +130,7 @@ describe("設定での切り替え（完了条件 1）", () => {
       providers: ["workers-ai", "openrouter"],
       models: { "workers-ai": WORKERS_MODEL, openrouter: OPENROUTER_MODEL },
       timeoutMs: 30_000,
+      openRouterReasoning: "omit",
     });
   });
 
@@ -529,5 +530,135 @@ describe("OpenRouter の呼び出し（完了条件 5）", () => {
       provider: "workers-ai",
       attempts: [{ provider: "openrouter", failure: "rate_limit" }, { provider: "workers-ai" }],
     });
+  });
+});
+
+/** OpenRouter だけを呼び、送った本文を返す。 */
+async function openRouterBody(
+  vars: Partial<LlmEnv>,
+  requestOptions: { maxOutputTokens?: number; thinking?: boolean; temperature?: number },
+): Promise<Record<string, unknown>> {
+  silenceLog();
+  const requests: Request[] = [];
+  mockFetch((request) => {
+    requests.push(request.clone());
+    return Response.json(chat('{"notify":true}'));
+  });
+  const ai = fakeAi(async () => chat("{}"));
+  const result = await generateJson(makeEnv(ai.AI, { LLM_PROVIDERS: "openrouter", ...vars }), {
+    prompt: PROMPT,
+    validate,
+    options: requestOptions,
+  });
+  expect(result).toMatchObject({ ok: true, provider: "openrouter" });
+  return (await requests[0]!.json()) as Record<string, unknown>;
+}
+
+describe("呼び出しごとの調整（options）", () => {
+  const options = { maxOutputTokens: 300, thinking: false, temperature: 0 };
+
+  it("Workers AI には max_completion_tokens・chat_template_kwargs.enable_thinking・temperature で送る", async () => {
+    silenceLog();
+    const ai = fakeAi(async () => chat('{"notify":true}'));
+
+    await generateJson(makeEnv(ai.AI), { prompt: PROMPT, validate, options });
+
+    const [, inputs] = ai.run.mock.calls[0] as [string, Record<string, unknown>];
+    expect(inputs).toEqual({
+      messages: [
+        { role: "system", content: PROMPT.system },
+        { role: "user", content: PROMPT.user },
+      ],
+      response_format: { type: "json_object" },
+      max_completion_tokens: 300,
+      chat_template_kwargs: { enable_thinking: false },
+      temperature: 0,
+    });
+  });
+
+  it("OpenRouter には、既定（omit）では思考の指定を送らない。思考なしを頼まれたら出力の上限も送らない", async () => {
+    const body = await openRouterBody({}, options);
+
+    expect(body).toEqual({
+      model: OPENROUTER_MODEL,
+      messages: [
+        { role: "system", content: PROMPT.system },
+        { role: "user", content: PROMPT.user },
+      ],
+      response_format: { type: "json_object" },
+      provider: { data_collection: "deny" },
+      temperature: 0,
+    });
+  });
+
+  it("omit でも、思考なしを頼まれていなければ、出力の上限は送る", async () => {
+    expect(await openRouterBody({}, { maxOutputTokens: 300 })).toMatchObject({ max_tokens: 300 });
+    const thinking = await openRouterBody(
+      { LLM_OPENROUTER_REASONING: "omit" },
+      { maxOutputTokens: 300, thinking: true },
+    );
+    expect(thinking.max_tokens).toBe(300);
+    expect("reasoning" in thinking).toBe(false);
+  });
+
+  it("send にすると、思考なしは reasoning.effort none、思考ありは reasoning.enabled で送る", async () => {
+    const off = await openRouterBody({ LLM_OPENROUTER_REASONING: "send" }, options);
+    expect(off).toMatchObject({
+      max_tokens: 300,
+      reasoning: { effort: "none" },
+      temperature: 0,
+      provider: { data_collection: "deny" },
+    });
+
+    const on = await openRouterBody(
+      { LLM_OPENROUTER_REASONING: " send " },
+      { ...options, thinking: true },
+    );
+    expect(on).toMatchObject({ max_tokens: 300, reasoning: { enabled: true } });
+
+    const unset = await openRouterBody({ LLM_OPENROUTER_REASONING: "send" }, { temperature: 0 });
+    expect("reasoning" in unset || "max_tokens" in unset).toBe(false);
+  });
+
+  it("知らない LLM_OPENROUTER_REASONING は、既定値で埋めずに config で失敗する", async () => {
+    silenceLog();
+    const fetchSpy = mockFetch(() => Response.json(chat('{"notify":true}')));
+    const ai = fakeAi(async () => chat('{"notify":true}'));
+
+    const result = await generateJson(makeEnv(ai.AI, { LLM_OPENROUTER_REASONING: "off" }), {
+      prompt: PROMPT,
+      validate,
+    });
+
+    expect(result).toMatchObject({ ok: false, failure: "config", attempts: [] });
+    expect(ai.run).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("指定した項目だけを送る。切り替え先にも同じ調整が渡る", async () => {
+    silenceLog();
+    const requests: Request[] = [];
+    mockFetch((request) => {
+      requests.push(request.clone());
+      return Response.json(chat('{"notify":true}'));
+    });
+    const ai = fakeAi(async () => {
+      throw new Error("3036");
+    });
+
+    const result = await generateJson(makeEnv(ai.AI), {
+      prompt: PROMPT,
+      validate,
+      options: { maxOutputTokens: 120 },
+    });
+
+    expect(result).toMatchObject({ ok: true, provider: "openrouter" });
+    const [, inputs] = ai.run.mock.calls[0] as [string, Record<string, unknown>];
+    expect(new Set(Object.keys(inputs))).toEqual(
+      new Set(["max_completion_tokens", "messages", "response_format"]),
+    );
+    const body = (await requests[0]!.json()) as Record<string, unknown>;
+    expect(body.max_tokens).toBe(120);
+    expect("reasoning" in body || "temperature" in body).toBe(false);
   });
 });

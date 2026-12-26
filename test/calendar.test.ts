@@ -147,6 +147,19 @@ function withCalendar<T>(
   return inAgent(`calendar-${name}`, callback);
 }
 
+/**
+ * 受信箱の処理（判定）まで動く巡回のテスト用。LLM を偽物（どの予定も「黙る」）にする。
+ * 偽物を入れなくても、テストの env.AI は Cloudflare に接続しない（test/judge-wired.test.ts）。
+ */
+function withSilentLlm(): Env {
+  const AI = {
+    run: async () => ({
+      choices: [{ message: { content: '{"decision":"silent","timing":null,"tasks":[]}' } }],
+    }),
+  };
+  return { ...withSecrets(), AI } as unknown as Env;
+}
+
 function context(storage: DurableObjectStorage, now: Date = NOW, e: Env = withSecrets()) {
   return { env: e, storage, now } satisfies PatrolContext;
 }
@@ -1169,7 +1182,8 @@ describe("配線した状態（Agent の巡回）", () => {
     // 0005 は 5 番目（あとに 0006 以降が続く）。
     expect(migrations[4]).toBe(m0005);
     expect(patrolSteps.map((step) => step.name)).toEqual(["calendar", "inbox", "outbox"]);
-    expect(Object.keys(inboxHandlers)).not.toContain(CALENDAR_EVENT_CHANGED);
+    // 処理（判定）は ISH-319 が登録した。
+    expect(Object.keys(inboxHandlers)).toContain(CALENDAR_EVENT_CHANGED);
   });
 
   it("Secrets の無い既定の状態では、Agent の巡回は Google を呼ばずに飛ばす", async () => {
@@ -1190,21 +1204,27 @@ describe("配線した状態（Agent の巡回）", () => {
     });
   });
 
-  it("巡回 1 回で変化が受信箱に入り、ハンドラが無いので未処理のまま残る", async () => {
+  it("巡回 1 回で変化が受信箱に入り、同じ巡回の受信箱の処理（判定）が済ませる", async () => {
     await withCalendar("wired-patrol", async (storage) => {
       captureLogs();
       const google = mockGoogle({ list: () => page([DENTIST, TRIP]) });
-
-      // Agent の patrol() と同じ枠・同じ step の一覧。Secrets だけを env に足す。
-      await runRecordedPatrol(context(storage), patrolSteps);
+      // Agent の patrol() と同じ枠・同じ step の一覧。Secrets と偽の LLM だけを env に足す。
+      // 予定を「これから始まる」ものにするため、時計を NOW に合わせる。
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(NOW);
+      try {
+        await runRecordedPatrol(context(storage, NOW, withSilentLlm()), patrolSteps);
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(google.requests.map((entry) => entry.url.host)).toEqual([
         "oauth2.googleapis.com",
         "www.googleapis.com",
       ]);
       expect(inbox(storage).map((row) => [row.type, row.payload.eventId, row.status])).toEqual([
-        [CALENDAR_EVENT_CHANGED, "evt-dentist", "pending"],
-        [CALENDAR_EVENT_CHANGED, "evt-trip", "pending"],
+        [CALENDAR_EVENT_CHANGED, "evt-dentist", "done"],
+        [CALENDAR_EVENT_CHANGED, "evt-trip", "done"],
       ]);
       expect(runs(storage)).toMatchObject([
         {
@@ -1414,7 +1434,7 @@ describe("レビューで見つかった場合", () => {
           return page(many(served * 10, 1), { nextPageToken: `p${served + 1}` });
         },
       });
-      await runRecordedPatrol(context(storage), patrolSteps);
+      await runRecordedPatrol(context(storage, NOW, withSilentLlm()), patrolSteps);
 
       expect(logs.events("calendar")[0]).toMatchObject({ status: "truncated", added: MAX_PAGES });
       expect(inbox(storage)).toHaveLength(MAX_PAGES);

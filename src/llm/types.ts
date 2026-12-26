@@ -29,9 +29,23 @@ export type LlmValidation<T> = { ok: true; value: T } | { ok: false };
 /** JSON として読めた値を受け取り、形を確かめる。例外を投げたら「形が違う」として扱う。 */
 export type LlmValidator<T> = (value: unknown) => LlmValidation<T>;
 
+/**
+ * 呼び出しごとの調整。指定しない項目は送らない（提供元の既定のまま）。
+ * 提供元ごとの項目名は docs/llm.md の「呼び出しごとの調整」。
+ */
+export type LlmOptions = {
+  /** 出力の上限（トークン）。思考が有効なモデルでは、思考の分もこの中に数えられる。 */
+  maxOutputTokens?: number;
+  /** 思考（reasoning）を使うか。Gemma 4 26B と GLM-4.7-Flash は、指定しなければ有効。 */
+  thinking?: boolean;
+  /** 0〜2。0 に近いほど、同じ入力に同じ答えを返しやすい。 */
+  temperature?: number;
+};
+
 export type LlmRequest<T> = {
   prompt: LlmPrompt;
   validate: LlmValidator<T>;
+  options?: LlmOptions;
 };
 
 /** 提供元 1 つを 1 回試した記録。プロンプトと応答の本文は持たない。 */
@@ -82,4 +96,6 @@ export type LlmEnv = {
   LLM_WORKERS_AI_MODEL?: string;
   LLM_OPENROUTER_MODEL?: string;
   LLM_TIMEOUT_SECONDS?: string;
+  /** "omit"（既定。OpenRouter に思考の指定を送らない）/ "send"。 */
+  LLM_OPENROUTER_REASONING?: string;
 };

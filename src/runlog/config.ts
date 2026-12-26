@@ -30,6 +30,8 @@ export const llmEstimate = {
    */
   neuronsPerMillionTokens: {
     "@cf/google/gemma-4-26b-a4b-it": { input: 9091, output: 27273 },
+    // 比較の候補（例題の実測で Neurons を見積もるため）。同じ出典、2026-12-27 に確認。
+    "@cf/zai-org/glm-4.7-flash": { input: 5500, output: 36400 },
   } as Readonly<Record<string, { input: number; output: number }>>,
   /** 無料枠（1 日）。Workers AI は 00:00 UTC に戻る。集計は日本時間の 1 日なので、境目は 9 時間ずれる。 */
   freePerDay: {

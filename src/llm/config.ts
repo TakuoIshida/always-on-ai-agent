@@ -7,7 +7,15 @@ export type LlmConfig = {
   models: Record<LlmProviderName, string>;
   /** 提供元 1 つあたりの時間切れ。 */
   timeoutMs: number;
+  /**
+   * OpenRouter に思考の指定（`reasoning`）を送るか。指定が無ければ "omit"（送らない）。
+   * 根拠は docs/llm.md の「OpenRouter と思考の指定」。
+   */
+  openRouterReasoning?: OpenRouterReasoning;
 };
+
+export const OPENROUTER_REASONING = ["omit", "send"] as const;
+export type OpenRouterReasoning = (typeof OPENROUTER_REASONING)[number];
 
 /**
  * 時間切れの上限（秒）。巡回のアラームは 1 回 15 分までで、提供元は 2 つある。
@@ -49,6 +57,12 @@ export function readLlmConfig(env: LlmEnv): LlmConfig | null {
     return null;
   }
 
+  const reasoning = (env.LLM_OPENROUTER_REASONING ?? "").trim() || "omit";
+  const openRouterReasoning = OPENROUTER_REASONING.find((name) => name === reasoning);
+  if (openRouterReasoning === undefined) {
+    return null;
+  }
+
   return {
     providers,
     models: {
@@ -56,5 +70,6 @@ export function readLlmConfig(env: LlmEnv): LlmConfig | null {
       openrouter: (env.LLM_OPENROUTER_MODEL ?? "").trim(),
     },
     timeoutMs: timeoutSeconds * 1000,
+    openRouterReasoning,
   };
 }
