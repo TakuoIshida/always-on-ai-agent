@@ -4,3 +4,7 @@
 
 # OpenRouter のキー（src/llm/）。空なら OpenRouter を呼ばない。
 OPENROUTER_API_KEY=
+
+# ntfy のトピック名（src/outbox/）。知っている人は通知を読めるので、推測されにくい長い乱数にする。
+# 空なら通知を送らず、送信箱に貯めたままにする。
+NTFY_TOPIC=
