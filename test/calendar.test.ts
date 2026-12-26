@@ -14,7 +14,7 @@ import {
   MAX_PAGES,
   parseItem,
 } from "../src/calendar/google";
-import { CalendarStepError } from "../src/calendar/step";
+import { CALENDAR_TIMEOUT_MS, CalendarStepError, createCalendarStep } from "../src/calendar/step";
 import { type SyncInput, applyCalendarSync } from "../src/calendar/sync";
 import { dateOnlyToMs } from "../src/calendar/time";
 import type { CalendarEvent } from "../src/calendar/types";
@@ -257,6 +257,7 @@ describe("Google への要求", () => {
       expect(request.headers.get("Authorization")).toBe(`Bearer ${FAKE_ACCESS_TOKEN}`);
       expect(Object.fromEntries(url.searchParams)).toEqual({
         singleEvents: "true",
+        orderBy: "startTime",
         showDeleted: "false",
         timeMin: "2027-01-18T00:00:00.000Z",
         timeMax: "2027-01-25T00:00:00.000Z",
@@ -345,7 +346,7 @@ describe("追加・変更・削除", () => {
       expect(inbox(storage)).toEqual([
         {
           type: CALENDAR_EVENT_CHANGED,
-          dedupeKey: "evt-dentist:2027-01-10T01:00:00.000Z:added",
+          dedupeKey: "evt-dentist:2027-01-10T01:00:00.000Z:added:g0",
           status: "pending",
           payload: {
             change: "added",
@@ -359,7 +360,7 @@ describe("追加・変更・削除", () => {
         },
         {
           type: CALENDAR_EVENT_CHANGED,
-          dedupeKey: "evt-trip:2027-01-11T01:00:00.000Z:added",
+          dedupeKey: "evt-trip:2027-01-11T01:00:00.000Z:added:g0",
           status: "pending",
           // 終日の予定は日付だけ。end は終わる日の翌日（Google の形のまま）。
           payload: {
@@ -430,8 +431,8 @@ describe("追加・変更・削除", () => {
 
       const changes = inbox(storage).slice(2);
       expect(changes.map((row) => row.dedupeKey)).toEqual([
-        "evt-dentist:2027-01-18T00:10:00.000Z:updated",
-        "evt-dentist:2027-01-18T01:10:00.000Z:updated",
+        "evt-dentist:2027-01-18T00:10:00.000Z:updated:g0",
+        "evt-dentist:2027-01-18T01:10:00.000Z:updated:g0",
       ]);
       expect(changes[0]?.payload).toEqual({
         change: "updated",
@@ -459,7 +460,9 @@ describe("追加・変更・削除", () => {
 
       // そのあとで消えたら、最後に見えていた updated で「削除」になる。
       await patrolOnce(storage, [], new Date(NOW.getTime() + 2 * HOUR));
-      expect(inbox(storage).at(-1)?.dedupeKey).toBe("evt-dentist:2027-01-18T00:30:00.000Z:deleted");
+      expect(inbox(storage).at(-1)?.dedupeKey).toBe(
+        "evt-dentist:2027-01-18T00:30:00.000Z:deleted:g0",
+      );
     });
   });
 
@@ -473,7 +476,7 @@ describe("追加・変更・削除", () => {
       expect(inbox(storage).slice(2)).toEqual([
         {
           type: CALENDAR_EVENT_CHANGED,
-          dedupeKey: "evt-trip:2027-01-11T01:00:00.000Z:deleted",
+          dedupeKey: "evt-trip:2027-01-11T01:00:00.000Z:deleted:g0",
           status: "pending",
           payload: {
             change: "deleted",
@@ -740,7 +743,10 @@ describe("ページ分け", () => {
           return page(many(served * 10, 2), { nextPageToken: `p${served + 1}` });
         },
       });
-      await calendarStep.run(context(storage, new Date(NOW.getTime() + HOUR)));
+      // 読めた分は入れたうえで、失敗として残す（巡回の記録で気づけるように）。
+      await expect(
+        calendarStep.run(context(storage, new Date(NOW.getTime() + HOUR))),
+      ).rejects.toThrow("CalendarTruncatedError");
 
       expect(google.listCalls()).toHaveLength(MAX_PAGES);
       expect(google.requests).toHaveLength(MAX_PAGES + 1);
@@ -1142,7 +1148,11 @@ describe("マイグレーション 0005", () => {
         "all_day",
         "updated_at",
       ]);
-      expect(columns(storage, "calendar_sync_state")).toEqual(["calendar_id", "last_started_ms"]);
+      expect(columns(storage, "calendar_sync_state")).toEqual([
+        "calendar_id",
+        "last_started_ms",
+        "generation",
+      ]);
     });
   });
 });
@@ -1239,6 +1249,183 @@ describe("配線した状態（Agent の巡回）", () => {
       expect(google.requests).toHaveLength(0);
       expect(inbox(storage)).toEqual([]);
       expect(runs(storage)).toMatchObject([{ outcome: "paused", steps: [] }]);
+    });
+  });
+});
+
+/** signal が切れるまで返らない fetch（切れたら、実際の fetch と同じく例外になる）。 */
+function hang(request: Request): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+  });
+}
+/** ヘッダは返るが、本文が終わらない応答。 */
+function stalledBody(): Response {
+  return new Response(new ReadableStream({ start() {} }), {
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("レビューで見つかった場合", () => {
+  it("消えて同じ updated のまま戻った予定は、もう一度「追加」になる。次の「削除」も入る", async () => {
+    await withCalendar("gone-and-back", async (storage) => {
+      captureLogs();
+      await patrolOnce(storage, [DENTIST, TRIP]);
+      // Google が TRIP を欠いた一覧を返し、次の巡回で同じ版のまま戻り、そのあと本当に消えた。
+      await patrolOnce(storage, [DENTIST], new Date(NOW.getTime() + HOUR));
+      await patrolOnce(storage, [DENTIST, TRIP], new Date(NOW.getTime() + 2 * HOUR));
+      await patrolOnce(storage, [DENTIST, TRIP], new Date(NOW.getTime() + 3 * HOUR));
+      await patrolOnce(storage, [DENTIST], new Date(NOW.getTime() + 4 * HOUR));
+
+      const trip = inbox(storage).filter((row) => row.payload.eventId === "evt-trip");
+      expect(trip.map((row) => row.dedupeKey)).toEqual([
+        "evt-trip:2027-01-11T01:00:00.000Z:added:g0",
+        "evt-trip:2027-01-11T01:00:00.000Z:deleted:g0",
+        "evt-trip:2027-01-11T01:00:00.000Z:added:g1",
+        "evt-trip:2027-01-11T01:00:00.000Z:deleted:g1",
+      ]);
+      // payload の形は変わらない。
+      expect(trip[2]?.payload).toEqual({ ...trip[0]?.payload, change: "added" });
+      expect(inbox(storage).filter((row) => row.payload.eventId === "evt-dentist")).toHaveLength(1);
+    });
+  });
+
+  it("「削除」の途中で落ちたら世代も巻き戻り、やり直しは同じキーになる（二重にならない）", async () => {
+    await withCalendar("generation-rollback", (storage) => {
+      applyCalendarSync(storage, input([event("evt-a"), event("evt-b")]));
+      const later = new Date(NOW.getTime() + HOUR);
+      expect(() =>
+        applyCalendarSync(storage, input([], later), (...args) => {
+          const result = enqueueEvent(...args);
+          if (args[1].dedupeKey.startsWith("evt-b:")) throw new Error("架空の障害");
+          return result;
+        }),
+      ).toThrow();
+      expect(inbox(storage)).toHaveLength(2);
+
+      applyCalendarSync(storage, input([], new Date(NOW.getTime() + 2 * HOUR)));
+      applyCalendarSync(storage, input([], new Date(NOW.getTime() + 3 * HOUR)));
+      expect(inbox(storage).map((row) => row.dedupeKey)).toEqual([
+        "evt-a:2027-01-10T01:00:00.000Z:added:g0",
+        "evt-b:2027-01-10T01:00:00.000Z:added:g0",
+        "evt-a:2027-01-10T01:00:00.000Z:deleted:g0",
+        "evt-b:2027-01-10T01:00:00.000Z:deleted:g0",
+      ]);
+    });
+  });
+
+  it("タイムゾーンの表記だけが変わった予定は「変更」にしない（瞬間で比べる）", async () => {
+    await withCalendar("offset-notation", async (storage) => {
+      captureLogs();
+      await patrolOnce(storage, [DENTIST, TRIP]);
+
+      // カレンダーのタイムゾーンを変えた。同じ瞬間が別のずれで返る。
+      const sameInstant = {
+        ...DENTIST,
+        start: { dateTime: "2027-01-19T23:30:00Z" },
+        end: { dateTime: "2027-01-19T18:30:00-06:00" },
+      };
+      await patrolOnce(storage, [sameInstant, TRIP], new Date(NOW.getTime() + HOUR));
+      expect(inbox(storage)).toHaveLength(2);
+      // 控えは新しい表記になる（このあとの「削除」に入る）。
+      expect(
+        storage.sql
+          .exec("SELECT start_at FROM calendar_events WHERE event_id = 'evt-dentist'")
+          .one(),
+      ).toEqual({ start_at: "2027-01-19T23:30:00Z" });
+
+      // 瞬間が変われば「変更」。終日の日付が変わっても「変更」。
+      const moved = {
+        ...sameInstant,
+        start: { dateTime: "2027-01-19T23:00:00Z" },
+        updated: "2027-01-18T01:10:00.000Z",
+      };
+      const longer = { ...TRIP, end: { date: "2027-01-24" }, updated: "2027-01-18T01:11:00.000Z" };
+      await patrolOnce(storage, [moved, longer], new Date(NOW.getTime() + 2 * HOUR));
+      expect(
+        inbox(storage)
+          .slice(2)
+          .map((row) => [row.payload.change, row.payload.eventId]),
+      ).toEqual([
+        ["updated", "evt-dentist"],
+        ["updated", "evt-trip"],
+      ]);
+    });
+  });
+
+  it("時間の上限は 8 秒（受信箱の 20 秒と合わせて 30 秒の手前）", () => {
+    expect(CALENDAR_TIMEOUT_MS).toBe(8_000);
+  });
+
+  it("時間切れは、どこで切れても timeout（やり直せる失敗）として記録する", async () => {
+    await withCalendar("timeout", async (storage) => {
+      const logs = captureLogs();
+      const step = createCalendarStep(30);
+
+      // トークンの応答が来ない。
+      mockGoogle({ token: hang, list: () => page([DENTIST]) });
+      await expect(step.run(context(storage))).rejects.toThrow("CalendarTokenError");
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      // トークンの本文が終わらない。
+      mockGoogle({ token: stalledBody, list: () => page([DENTIST]) });
+      await expect(step.run(context(storage))).rejects.toThrow("CalendarTokenError");
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      // 一覧の応答が来ない。
+      mockGoogle({ list: (_url, request) => hang(request) });
+      await expect(step.run(context(storage))).rejects.toThrow("CalendarFetchError");
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      // 一覧の本文が終わらない。
+      mockGoogle({ list: stalledBody });
+      await expect(step.run(context(storage))).rejects.toThrow("CalendarFetchError");
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      // 2 ページ目で切れる（トークンと 1 ページ目で時間を使った）。途中までの結果は入れない。
+      mockGoogle({
+        list: (url, request) =>
+          url.searchParams.get("pageToken") === null
+            ? page([DENTIST], { nextPageToken: "p2" })
+            : hang(request),
+      });
+      await expect(step.run(context(storage))).rejects.toThrow("CalendarFetchError");
+
+      expect(logs.events("calendar")).toEqual([
+        { event: "calendar", status: "token_failed", reason: "timeout", retryable: true },
+        { event: "calendar", status: "token_failed", reason: "timeout", retryable: true },
+        { event: "calendar", status: "fetch_failed", reason: "timeout", retryable: true },
+        { event: "calendar", status: "fetch_failed", reason: "timeout", retryable: true },
+        { event: "calendar", status: "fetch_failed", reason: "timeout", retryable: true },
+      ]);
+      expect(inbox(storage)).toEqual([]);
+      expect(snapshotIds(storage)).toEqual([]);
+    });
+  });
+
+  it("読み切れない巡回は、巡回の記録に CalendarTruncatedError として残る", async () => {
+    await withCalendar("truncated-recorded", async (storage) => {
+      const logs = captureLogs();
+      let served = 0;
+      mockGoogle({
+        list: () => {
+          served += 1;
+          return page(many(served * 10, 1), { nextPageToken: `p${served + 1}` });
+        },
+      });
+      await runRecordedPatrol(context(storage), patrolSteps);
+
+      expect(logs.events("calendar")[0]).toMatchObject({ status: "truncated", added: MAX_PAGES });
+      expect(inbox(storage)).toHaveLength(MAX_PAGES);
+      const run = storage.sql
+        .exec<{ outcome: string; steps: string }>("SELECT outcome, steps FROM patrol_runs")
+        .one();
+      expect(run.outcome).toBe("failed");
+      expect(JSON.parse(run.steps)).toMatchObject([
+        { step: "calendar", status: "failed", error: "CalendarTruncatedError" },
+        { step: "inbox", status: "ok" },
+        { step: "outbox", status: "ok" },
+      ]);
     });
   });
 });

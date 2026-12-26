@@ -18,7 +18,8 @@ export const EVENT_FIELDS =
 export const PAGE_SIZE = 250;
 /**
  * ページ数の上限。カレンダーの巡回のサブリクエストは、トークン 1 回 + 4 ページ = 5 回まで。
- * 無料枠は 1 回の呼び出しで 50 回。同じ巡回で受信箱が LLM を呼ぶ（20 件 × 提供元 2 つ = 40 回まで）ので、残りに収める。
+ * 無料枠は 1 回の呼び出しで 50 回。同じ巡回で受信箱が LLM を呼び（20 件 × 提供元 2 つ = 40 回まで）、
+ * 送信箱が通知を送る（3 回まで）ので、5 + 40 + 3 = 48 回に収める。
  */
 export const MAX_PAGES = 4;
 
@@ -77,6 +78,25 @@ function thrown(signal: AbortSignal): GoogleFailure {
 }
 
 /**
+ * 応答の本文を JSON として読む。読めなければ null。
+ * 読んでいる途中で時間切れになったら例外を投げる（呼び出し側が timeout として記録する）。
+ * 本文の読み取りが signal に従わない場合でも止まるよう、signal と競わせる。
+ */
+async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new Error("aborted"));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([response.json().catch(() => null), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
  * リフレッシュトークンからアクセストークンを得る。例外は投げずに、失敗の種類で返す。
  * 返したトークンは呼び出し側の変数にだけ置く（保存しない・ログに出さない）。
  */
@@ -98,7 +118,7 @@ export async function fetchAccessToken(
       }).toString(),
       signal,
     });
-    body = await response.json().catch(() => null);
+    body = await readJson(response, signal);
   } catch {
     return thrown(signal);
   }
@@ -158,7 +178,11 @@ export function parseItem(raw: unknown): Parsed {
   return { kind: "unreadable", id };
 }
 
-/** 予定の一覧の URL。繰り返しの予定は各回に展開し、削除済みは含めない。 */
+/**
+ * 予定の一覧の URL。繰り返しの予定は各回に展開し、削除済みは含めない。
+ * 始まりの早い順に読む（orderBy=startTime は singleEvents=true のときだけ使える）。
+ * ページ数の上限で止めたとき、読めないのは期間のうしろ側の予定になる。
+ */
 export function eventsListUrl(
   calendarId: string,
   window: { timeMin: Date; timeMax: Date },
@@ -166,6 +190,7 @@ export function eventsListUrl(
 ): string {
   const params = new URLSearchParams({
     singleEvents: "true",
+    orderBy: "startTime",
     showDeleted: "false",
     timeMin: window.timeMin.toISOString(),
     timeMax: window.timeMax.toISOString(),
@@ -205,7 +230,7 @@ export async function listEvents(
         await response.body?.cancel();
         return failure("http_error", response.status);
       }
-      body = await response.json().catch(() => null);
+      body = await readJson(response, signal);
     } catch {
       return thrown(signal);
     }

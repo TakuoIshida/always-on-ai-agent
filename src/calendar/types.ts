@@ -31,7 +31,17 @@ export type CalendarEvent = {
   updated: string;
 };
 
-/** 重複を除くキー。同じ予定の 2 回目の変更は updated が変わるので、別のキーになる。 */
-export function calendarDedupeKey(event: CalendarEvent, change: CalendarChange): string {
-  return `${event.eventId}:${event.updated}:${change}`;
+/**
+ * 重複を除くキー。予定の ID・版（updated）・変化の種類・世代。
+ * - 同じ予定の 2 回目の変更は updated が変わるので、別のキーになる。
+ * - 世代は「削除」を入れた巡回のたびに 1 進む（calendar_sync_state）。消えて同じ updated のまま
+ *   戻った予定の「追加」や、その次の「削除」が、前のキーとぶつからない。
+ * - 途中で落ちた巡回は世代ごと巻き戻るので、やり直しでは同じキーになる（二重にならない）。
+ */
+export function calendarDedupeKey(
+  event: CalendarEvent,
+  change: CalendarChange,
+  generation: number,
+): string {
+  return `${event.eventId}:${event.updated}:${change}:g${generation}`;
 }

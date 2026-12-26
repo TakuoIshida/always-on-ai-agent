@@ -61,8 +61,25 @@ function fromRow(row: SnapshotRow): CalendarEvent {
   };
 }
 
+/** 控えの行と 1 文字も違わないか。 */
+function identical(a: CalendarEvent, b: CalendarEvent): boolean {
+  return (
+    a.title === b.title &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.allDay === b.allDay &&
+    a.updated === b.updated
+  );
+}
+
+/**
+ * 予定名と日時が同じか。時刻のある予定は瞬間で比べる（カレンダーのタイムゾーンを変えると、
+ * 同じ瞬間でもずれの表記が変わる）。終日の予定は日付の文字列で比べる。
+ */
 function sameContent(a: CalendarEvent, b: CalendarEvent): boolean {
-  return a.title === b.title && a.start === b.start && a.end === b.end && a.allDay === b.allDay;
+  if (a.title !== b.title || a.allDay !== b.allDay) return false;
+  if (a.allDay) return a.start === b.start && a.end === b.end;
+  return Date.parse(a.start) === Date.parse(b.start) && Date.parse(a.end) === Date.parse(b.end);
 }
 
 /**
@@ -95,11 +112,14 @@ export function applyCalendarSync(
     cursor.toArray();
     result.rowsWritten += cursor.rowsWritten;
   };
+  let generation = 0;
+  let detectedDelete = false;
   const emit = (change: CalendarChange, event: CalendarEvent): void => {
     const payload: CalendarEventChangedPayload = { change, ...event };
+    const dedupeKey = calendarDedupeKey(event, change, generation);
     const { created } = enqueue(
       storage,
-      { type: CALENDAR_EVENT_CHANGED, dedupeKey: calendarDedupeKey(event, change), payload },
+      { type: CALENDAR_EVENT_CHANGED, dedupeKey, payload },
       input.startedAt,
     );
     if (created) result[change] += 1;
@@ -108,14 +128,16 @@ export function applyCalendarSync(
 
   storage.transactionSync(() => {
     const state = sql
-      .exec<{
-        last_started_ms: number;
-      }>("SELECT last_started_ms FROM calendar_sync_state WHERE calendar_id = ?", input.calendarId)
+      .exec<{ last_started_ms: number; generation: number }>(
+        "SELECT last_started_ms, generation FROM calendar_sync_state WHERE calendar_id = ?",
+        input.calendarId,
+      )
       .toArray()[0];
     if (state && state.last_started_ms > startedMs) {
       result.stale = true;
       return;
     }
+    generation = state?.generation ?? 0;
     if (!state || state.last_started_ms !== startedMs) {
       write(
         `INSERT INTO calendar_sync_state (calendar_id, last_started_ms) VALUES (?, ?)
@@ -139,10 +161,10 @@ export function applyCalendarSync(
       if (previous) {
         // 控えのほうが新しければ、触らない。
         if (Date.parse(previous.updated) > Date.parse(event.updated)) continue;
-        const changed = !sameContent(previous, event);
-        // 持っていない項目（説明・参加者など）だけが変わったときは、出来事にしない。
-        if (!changed && previous.updated === event.updated) continue;
-        if (changed) emit("updated", event);
+        if (identical(previous, event)) continue;
+        // 持っていない項目（説明・参加者など）や、日時の表記だけが変わったときは、
+        // 出来事にせず、控えだけを新しくする。
+        if (!sameContent(previous, event)) emit("updated", event);
       } else {
         emit("added", event);
       }
@@ -173,12 +195,24 @@ export function applyCalendarSync(
       // 期間より先の予定（先読みの日数を減らしたとき）は、控えに残す。次に期間へ入ったとき比べる。
       if (startMs >= timeMaxMs) continue;
       // 終わった予定は、期間から外れただけ。削除にしない。
-      if (endMs <= timeMinMs) result.pruned += 1;
-      else emit("deleted", previous);
+      if (endMs <= timeMinMs) {
+        result.pruned += 1;
+      } else {
+        emit("deleted", previous);
+        detectedDelete = true;
+      }
       write(
         "DELETE FROM calendar_events WHERE calendar_id = ? AND event_id = ?",
         input.calendarId,
         previous.eventId,
+      );
+    }
+    // 「削除」を入れたら世代を進める。このあと同じ版のまま戻った予定は、新しい世代の「追加」になる。
+    if (detectedDelete) {
+      write(
+        "UPDATE calendar_sync_state SET generation = ? WHERE calendar_id = ?",
+        generation + 1,
+        input.calendarId,
       );
     }
   });

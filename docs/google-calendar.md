@@ -83,7 +83,10 @@ Secrets が 3 つ揃うまで、Google を呼ばない（ログ `{"event":"calen
 ## 受信箱に入れる出来事
 
 - 種類: `calendar.event_changed`（`CALENDAR_EVENT_CHANGED`）。処理（ハンドラ）は ISH-319 が登録する。
-- `dedupeKey`: `<予定の ID>:<updated>:<added|updated|deleted>`。同じ予定の 2 回目の変更は `updated` が進むので別のキーになる。
+- `dedupeKey`: `<予定の ID>:<updated>:<added|updated|deleted>:g<世代>`。
+  - 同じ予定の 2 回目の変更は `updated` が進むので別のキーになる。
+  - 世代は、「削除」を入れた巡回のたびに 1 進む番号（`calendar_sync_state.generation`）。一覧から消えて「削除」になった予定が、同じ `updated` のまま戻ると、新しい世代の「追加」として入る。
+  - 世代は投入と同じトランザクションで進む。途中で落ちた巡回のやり直しは同じキーになり、二重にならない。
 - payload（`CalendarEventChangedPayload`）:
 
   ```json
@@ -122,6 +125,7 @@ timeZone,nextPageToken,items(id,status,summary,updated,start(date,dateTime),end(
 - 同期トークンは `timeMin` / `timeMax` と一緒に使えない（予定の一覧）。期間を絞れないと、過去の予定の変化も届き、最初の同期ですべての予定を読むことになる。トークンの失効（410）のやり直しも要る。
 - 期間は「いま 〜 いま + 先読みの日数」。`timeMin` は予定の終わり、`timeMax` は予定の始まりに効く（予定の一覧）。終わった予定は返らないので、過去の予定の変化は入らない。
 - `singleEvents=true` で、繰り返しの予定を各回に展開する。1 回だけの変更・取り消しは、その回だけの変化になる。
+- `orderBy=startTime` で、始まりの早い順に読む（`singleEvents=true` のときだけ使える。予定の一覧）。ページ数の上限で止めたとき、読めないのは期間のうしろ側の予定に決まる。
 - `showDeleted=false`。取り消し済み（`cancelled`）が返ってきても、見えていない予定として扱う。
 
 | 控え | 今回の取得                                      | 扱い                                               |
@@ -134,6 +138,7 @@ timeZone,nextPageToken,items(id,status,summary,updated,start(date,dateTime),end(
 | ある | 無い。期間内のはず                              | `deleted`                                          |
 
 - `updated` だけ進むのは、取得していない項目（説明・参加者など）が変わったとき。LLM に渡す内容が同じなので、呼ばない。
+- 時刻のある予定の日時は、瞬間で比べる。カレンダーのタイムゾーンを変えると同じ瞬間が別のずれで返るが、「変更」にしない（控えの表記だけ新しくする）。終日の予定は日付の文字列で比べる。
 - 予定が先読みの期間より先へ動かされたときは `deleted` になり、期間に入ったときに `added` になる。
 - 終日の予定の始まり・終わりは、カレンダーのタイムゾーンの 0 時で数える。
 
@@ -173,15 +178,18 @@ timeZone,nextPageToken,items(id,status,summary,updated,start(date,dateTime),end(
 }
 ```
 
-| `status`       | 意味                                                         | 巡回                       |
-| -------------- | ------------------------------------------------------------ | -------------------------- |
-| `ok`           | 取得して比べた                                               | 成功                       |
-| `truncated`    | ページ数の上限で止めた。追加・変更だけ入れ、削除は検出しない | 成功                       |
-| `stale`        | より新しい巡回が先に反映していた                             | 成功                       |
-| `skipped`      | Secrets が無い                                               | 成功                       |
-| `config_error` | `CALENDAR_LOOKAHEAD_DAYS` が読めない                         | 失敗 `CalendarConfigError` |
-| `token_failed` | アクセストークンを取れない                                   | 失敗 `CalendarTokenError`  |
-| `fetch_failed` | 予定の一覧を取れない                                         | 失敗 `CalendarFetchError`  |
+| `status`       | 意味                                                         | 巡回                          |
+| -------------- | ------------------------------------------------------------ | ----------------------------- |
+| `ok`           | 取得して比べた                                               | 成功                          |
+| `truncated`    | ページ数の上限で止めた。追加・変更だけ入れ、削除は検出しない | 失敗 `CalendarTruncatedError` |
+| `stale`        | より新しい巡回が先に反映していた                             | 成功                          |
+| `skipped`      | Secrets が無い                                               | 成功                          |
+| `config_error` | `CALENDAR_LOOKAHEAD_DAYS` が読めない                         | 失敗 `CalendarConfigError`    |
+| `token_failed` | アクセストークンを取れない                                   | 失敗 `CalendarTokenError`     |
+| `fetch_failed` | 予定の一覧を取れない                                         | 失敗 `CalendarFetchError`     |
+
+- `truncated` を失敗にする理由: 読めた分は受信箱に入るが、削除を検出できず、期間のうしろ側の予定も見えていない。成功のままだと、続いても巡回の記録（`/admin/status` の成功率・失敗の内訳）に出ず、気づけない。出たら `CALENDAR_LOOKAHEAD_DAYS` を減らす。
+- 時間の上限は、トークンの取得と一覧の取得の合計で 8 秒。SDK は巡回が 30 秒を超えると同じ巡回をもう 1 本始める。後ろの受信箱が 20 秒まで新しい出来事を始めるので、8 + 20 = 28 秒に収める。超えたら、その巡回では何も入れず、次の巡回でやり直す。応答の本文を読んでいる途中で切れても `timeout` になる。
 
 失敗の行には `reason`・`retryable`・`httpStatus` が付く。失敗しても巡回のほかの処理は続き、次の巡回でやり直す。
 
@@ -190,13 +198,13 @@ timeZone,nextPageToken,items(id,status,summary,updated,start(date,dateTime),end(
 | `invalid_grant`       | false                 | リフレッシュトークンが失効・取り消し。同意をやり直す |
 | `invalid_client`      | false                 | クライアント ID か秘密が違う。Secrets を直す         |
 | `http_error`          | 408・429・5xx は true | そのほかの HTTP エラー                               |
-| `network` / `timeout` | true                  | 接続できない / 20 秒で時間切れ                       |
+| `network` / `timeout` | true                  | 接続できない / 8 秒で時間切れ                        |
 | `invalid_response`    | false                 | 応答の形が違う                                       |
 
 ## 無料枠
 
-- **サブリクエスト**: トークン 1 回 + 予定の一覧 4 ページまで = **5 回/巡回**。同じ巡回で受信箱が LLM を呼ぶ分（20 件 × 提供元 2 つ = 40 回まで）と合わせて 45 回で、上限 50 回に収まる。
-- 1 ページ 250 件 × 4 ページ = 1,000 件まで。超えたら `truncated`。
+- **サブリクエスト**: トークン 1 回 + 予定の一覧 4 ページまで = **5 回/巡回**。同じ巡回で受信箱が LLM を呼ぶ分（20 件 × 提供元 2 つ = 40 回まで）とと、送信箱が ntfy を呼ぶ分（1 日 3 件まで = 3 回）を合わせて 5 + 40 + 3 = 48 回で、上限 50 回に収まる。
+- 1 ページ 250 件 × 4 ページ = 1,000 件まで。超えたら `truncated`（失敗として残る）。
 - **書き込み行数**（上限 10 万行/日）:
   - 変化の無い巡回: 状態の 1 行。96 回で 96 行/日。
   - 変化 1 件: 控え 1 行 + 受信箱へ入れる 4 行 + 受信箱の処理 3 行 = 8 行。
