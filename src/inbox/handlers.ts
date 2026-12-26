@@ -3,6 +3,8 @@ import { APPROVAL_RESPONDED, handleApprovalResponded } from "../approval/respond
 import { CALENDAR_EVENT_CHANGED } from "../calendar/types";
 import { createCalendarJudgeHandler } from "../judge/handler";
 import type { PatrolContext } from "../patrol/run";
+import { handleReminderDue } from "../reminder/handler";
+import { REMINDER_DUE } from "../reminder/types";
 import type { InboxEvent } from "./store";
 
 /** 出来事 1 件の処理。例外を投げると失敗として数え、次の巡回でやり直す。 */
@@ -20,4 +22,5 @@ export const inboxHandlers: InboxHandlers = {
     createProposal,
     invalidateProposals: invalidateProposalsForEvent,
   }),
+  [REMINDER_DUE]: handleReminderDue,
 };

@@ -34,5 +34,7 @@
     // この Worker の公開 URL の土台（例: https://<名前>.<サブドメイン>.workers.dev）。
     // 通知のボタン（承認・却下・詳細）の行き先に使う。空ならボタンを付けない。
     "PUBLIC_BASE_URL": "",
+    // 「前日の夕方」の通知の時（日本時間、0 分）。通知を送る時間帯の 7〜21 だけ（src/reminder/）。
+    "REMINDER_EVENING_HOUR": "18",
   },
 }

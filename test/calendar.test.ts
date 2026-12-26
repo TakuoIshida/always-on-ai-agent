@@ -1181,7 +1181,12 @@ describe("配線した状態（Agent の巡回）", () => {
   it("0005 が一覧に入り、calendarStep が受信箱の前で呼ばれる", () => {
     // 0005 は 5 番目（あとに 0006 以降が続く）。
     expect(migrations[4]).toBe(m0005);
-    expect(patrolSteps.map((step) => step.name)).toEqual(["calendar", "inbox", "outbox"]);
+    expect(patrolSteps.map((step) => step.name)).toEqual([
+      "calendar",
+      "inbox",
+      "reminder",
+      "outbox",
+    ]);
     // 処理（判定）は ISH-319 が登録した。
     expect(Object.keys(inboxHandlers)).toContain(CALENDAR_EVENT_CHANGED);
   });
@@ -1199,7 +1204,12 @@ describe("配線した状態（Agent の巡回）", () => {
       ]);
       expect(runs(storage).at(-1)).toMatchObject({
         outcome: "ok",
-        steps: [{ step: "calendar", status: "ok" }, { step: "inbox" }, { step: "outbox" }],
+        steps: [
+          { step: "calendar", status: "ok" },
+          { step: "inbox" },
+          { step: "reminder" },
+          { step: "outbox" },
+        ],
       });
     });
   });
@@ -1232,6 +1242,7 @@ describe("配線した状態（Agent の巡回）", () => {
           steps: [
             { step: "calendar", status: "ok" },
             { step: "inbox", status: "ok" },
+            { step: "reminder", status: "ok" },
             { step: "outbox", status: "ok" },
           ],
         },
@@ -1252,6 +1263,7 @@ describe("配線した状態（Agent の巡回）", () => {
           steps: [
             { step: "calendar", status: "failed", error: "CalendarTokenError" },
             { step: "inbox", status: "ok" },
+            { step: "reminder", status: "ok" },
             { step: "outbox", status: "ok" },
           ],
         },
@@ -1445,6 +1457,7 @@ describe("レビューで見つかった場合", () => {
       expect(JSON.parse(run.steps)).toMatchObject([
         { step: "calendar", status: "failed", error: "CalendarTruncatedError" },
         { step: "inbox", status: "ok" },
+        { step: "reminder", status: "ok" },
         { step: "outbox", status: "ok" },
       ]);
     });

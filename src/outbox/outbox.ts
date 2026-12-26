@@ -80,6 +80,36 @@ export function enqueueNotification(
   return { id: existing.id, created: false };
 }
 
+/** 送信待ちの通知（始まるのが早い順）。貯めた側が、古くなった通知を取り下げるために読む。 */
+export function listPendingNotifications(sql: SqlStorage): { id: number; dedupeKey: string }[] {
+  return sql
+    .exec<{ id: number; dedupe_key: string }>(
+      `SELECT id, dedupe_key FROM outbox INDEXED BY outbox_status
+       WHERE status = 'pending' ORDER BY event_starts_at, id`,
+    )
+    .toArray()
+    .map((row) => ({ id: row.id, dedupeKey: row.dedupe_key }));
+}
+
+/**
+ * 送信待ちの通知を、送らずに終える（予定が変わった・消えた）。状態は expired、理由は withdrawn。
+ * 送信中・送信済みの通知は変えない。取り下げたら true。
+ */
+export function withdrawNotification(sql: SqlStorage, id: number, nowMs: number): boolean {
+  const rows = sql
+    .exec(
+      `UPDATE outbox SET status = 'expired', last_error = 'withdrawn', updated_at = ?
+       WHERE id = ? AND status = 'pending'
+       RETURNING id`,
+      nowMs,
+      id,
+    )
+    .toArray();
+  if (rows.length === 0) return false;
+  logEvent("outbox", { id, status: "expired", error: "withdrawn" });
+  return true;
+}
+
 /** 途中で落ちて「送信中」のまま残った通知を、送信待ちに戻す。上限に達していたら終える。 */
 function releaseStaleClaims(sql: SqlStorage, nowMs: number): void {
   const rows = sql

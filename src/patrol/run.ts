@@ -1,5 +1,6 @@
 import { safeErrorName } from "../inbox/step";
 import { logEvent } from "../log";
+import type { ReminderScheduler } from "../reminder/types";
 
 export const PATROL_INTERVAL_SECONDS = 15 * 60;
 
@@ -7,6 +8,8 @@ export type PatrolContext = {
   env: Env;
   storage: DurableObjectStorage;
   now: Date;
+  /** 通知の予約の操作（src/reminder/）。Agent の巡回だけが渡す。無ければ、予約は変えない。 */
+  reminders?: ReminderScheduler;
 };
 
 export type PatrolStep = {

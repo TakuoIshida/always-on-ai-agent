@@ -6,6 +6,7 @@ import worker from "../src/index";
 import { inboxStep } from "../src/inbox/step";
 import { outboxStep } from "../src/outbox/step";
 import { patrolSteps } from "../src/patrol/steps";
+import { reminderStep } from "../src/reminder";
 import type { StatusReport } from "../src/runlog/status";
 import { inAgent } from "./runlog-helpers";
 
@@ -51,7 +52,7 @@ function runRows(): Promise<RunRow[]> {
 describe("配線した状態（Worker の入口から）", () => {
   it("巡回 1 回が 1 行として残り、/admin/status の成功率に出る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    expect(patrolSteps).toEqual([calendarStep, inboxStep, outboxStep]);
+    expect(patrolSteps).toEqual([calendarStep, inboxStep, reminderStep, outboxStep]);
     // Google の Secrets は無い。カレンダーの step は Google を呼ばずに飛ばす。
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
@@ -65,6 +66,7 @@ describe("配線した状態（Worker の入口から）", () => {
     expect(JSON.parse(rows[0]!.steps!)).toMatchObject([
       { step: "calendar", status: "ok" },
       { step: "inbox", status: "ok" },
+      { step: "reminder", status: "ok" },
       { step: "outbox", status: "ok" },
     ]);
     expect(fetchSpy.mock.calls.map((args) => new Request(args[0]).url)).not.toEqual(

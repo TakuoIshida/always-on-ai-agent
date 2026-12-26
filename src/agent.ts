@@ -5,6 +5,8 @@ import { runMigrations } from "./db/migrate";
 import { migrations } from "./db/migrations";
 import { PATROL_INTERVAL_SECONDS } from "./patrol/run";
 import { patrolSteps } from "./patrol/steps";
+import { onReminderDue } from "./reminder/deliver";
+import { REMINDER_CALLBACK, type ReminderScheduler } from "./reminder/types";
 import { type PauseState, setPaused } from "./runlog/control";
 import { runRecordedPatrol } from "./runlog/patrol";
 import { buildStatus, type StatusReport } from "./runlog/status";
@@ -23,9 +25,39 @@ export class AlwaysOnAgent extends Agent<Env> {
   /** scheduleEvery() が 15 分ごとに呼ぶ。 */
   async patrol(): Promise<void> {
     await runRecordedPatrol(
-      { env: this.env, storage: this.ctx.storage, now: new Date() },
+      {
+        env: this.env,
+        storage: this.ctx.storage,
+        now: new Date(),
+        reminders: this.reminderScheduler(),
+      },
       patrolSteps,
     );
+  }
+
+  /**
+   * schedule() が、通知の時刻（前日の夕方 / 1 時間前）に呼ぶ。payload は予約したときのもの。
+   * 受信箱に入れ、その場で送信箱まで流す（src/reminder/deliver.ts）。
+   */
+  async reminderDue(payload: unknown): Promise<void> {
+    await onReminderDue({ env: this.env, storage: this.ctx.storage, now: new Date() }, payload);
+  }
+
+  /** 通知の予約を、SDK の予約（schedule / listSchedules / cancelSchedule）につなぐ。 */
+  private reminderScheduler(): ReminderScheduler {
+    return {
+      list: async () =>
+        (await this.listSchedules({ type: "scheduled" }))
+          .filter((schedule) => schedule.callback === REMINDER_CALLBACK)
+          .map(({ id, payload }) => ({ id, payload })),
+      // idempotent: 同じ callback と payload の予約があれば、増やさずにそれを返す。
+      set: async (payload) => {
+        await this.schedule(new Date(payload.at), REMINDER_CALLBACK, payload, { idempotent: true });
+      },
+      cancel: async (id) => {
+        await this.cancelSchedule(id);
+      },
+    };
   }
 
   /**
