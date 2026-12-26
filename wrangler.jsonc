@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "always-on-ai-agent",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat"],
+  // Workers Free は SQLite 版の Durable Object だけ作れる。
+  "durable_objects": {
+    "bindings": [{ "name": "AlwaysOnAgent", "class_name": "AlwaysOnAgent" }],
+  },
+  // これは Durable Object のクラスの登録。テーブルの更新は src/db/migrations/ で行う。
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AlwaysOnAgent"] }],
+  // console.log の構造化ログを Workers Logs に残す。
+  "observability": { "enabled": true },
+}
