@@ -64,6 +64,28 @@ describe("管理用の受け口の認証", () => {
     }
   });
 
+  it("ADMIN_TOKEN の前後の空白・改行は落として比べる。送られてきた側は緩めない", async () => {
+    const routes = { "GET /admin/ping": async () => Response.json({ ok: true }) };
+    const status = async (token: string, authorization: string) =>
+      (await handleAdminRequest(request("/admin/ping", { authorization }), envWith(token), routes))
+        .status;
+
+    // Secrets に貼るときに付きやすい、末尾の改行・前後の空白。
+    for (const token of [`${TOKEN}\n`, `${TOKEN}\r\n`, `  ${TOKEN}  `, `\t${TOKEN}\n\n`]) {
+      expect([token, await status(token, `Bearer ${TOKEN}`)]).toEqual([token, 200]);
+      expect(await status(token, "Bearer wrong")).toBe(401);
+      expect(await status(token, `Bearer ${TOKEN}x`)).toBe(401);
+      expect(await status(token, `Bearer ${TOKEN.slice(0, -1)}`)).toBe(401);
+    }
+    // 送られてきた側: 余分な語が続くもの・途中に空白があるものは拒む。
+    expect(await status(TOKEN, `Bearer ${TOKEN} extra`)).toBe(401);
+    expect(await status(TOKEN, `Bearer ${TOKEN.slice(0, 5)} ${TOKEN.slice(5)}`)).toBe(401);
+    // 途中に空白のある設定値は、どの要求とも一致しない（途中の空白は落とさない）。
+    expect(await status("ab cd", "Bearer ab cd")).toBe(401);
+    expect(await status("ab cd", "Bearer abcd")).toBe(401);
+    expect(await status("ab cd", "Bearer ab")).toBe(401);
+  });
+
   it("本番と同じ設定（Secret なし）の入口も拒む", async () => {
     const response = await exports.default.fetch("https://example.com/admin/status", {
       headers: { Authorization: `Bearer ${TOKEN}` },

@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { calendarStep } from "../src/calendar";
 import worker from "../src/index";
@@ -9,7 +9,12 @@ import { outboxStep } from "../src/outbox/step";
 import { patrolSteps } from "../src/patrol/steps";
 import { reminderStep } from "../src/reminder";
 import type { StatusReport } from "../src/runlog/status";
-import { inAgent } from "./runlog-helpers";
+import { inAgent, resetAgentData } from "./runlog-helpers";
+
+// Agent は本番と同じ名前の 1 つ。テストごとに表を空に戻すので、単独でも、どの順でも通る。
+beforeEach(async () => {
+  await inAgent(AGENT_NAME, resetAgentData);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -49,7 +54,7 @@ function runRows(): Promise<RunRow[]> {
   );
 }
 
-// Worker の入口 → Agent（名前は本番と同じ）まで通す。状態を引き継ぐので、順に流す。
+// Worker の入口 → Agent（名前は本番と同じ）まで通す。
 describe("配線した状態（Worker の入口から）", () => {
   it("巡回 1 回が 1 行として残り、/admin/status の成功率に出る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -82,6 +87,7 @@ describe("配線した状態（Worker の入口から）", () => {
 
   it("停止 → 巡回しても step が呼ばれず「停止中」の行が残る → status に出る → 再開で戻る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await patrolOnce();
     const inbox = vi.spyOn(inboxStep, "run");
     const outbox = vi.spyOn(outboxStep, "run");
     const calendar = vi.spyOn(calendarStep, "run");
@@ -118,6 +124,7 @@ describe("配線した状態（Worker の入口から）", () => {
 
   it("失敗した step は、成功率と失敗の内訳に出る（本文は出ない）", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await patrolOnce();
     vi.spyOn(outboxStep, "run").mockRejectedValue(new TypeError("架空の予定「歯医者」"));
 
     await patrolOnce();
@@ -125,7 +132,7 @@ describe("配線した状態（Worker の入口から）", () => {
     const response = await call("GET", "/admin/status");
     const text = await response.text();
     const report = JSON.parse(text) as StatusReport;
-    expect(report.patrols).toMatchObject({ total: 4, ok: 2, failed: 1, successRate: 0.6667 });
+    expect(report.patrols).toMatchObject({ total: 2, ok: 1, failed: 1, successRate: 0.5 });
     expect(report.patrols.failures).toEqual([{ step: "outbox", error: "TypeError", count: 1 }]);
     expect(text).not.toContain("歯医者");
   });
