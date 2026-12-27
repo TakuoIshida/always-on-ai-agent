@@ -62,6 +62,11 @@ const ROWS = {
   judged: 9,
   /** 実測（LLM の記録 1 回 3 行）。提供元を切り替えたときの 2 回目。 */
   llmSecondAttempt: 3,
+  /**
+   * 実測の 3 行 × 提供元 2 つ。LLM の枠が切れたあとの巡回は、1 件だけ LLM を試し、どちらも失敗して
+   * 記録を 2 行書く（残りの出来事は LLM を呼ばずに回す）。
+   */
+  llmProbe: 6,
   /** 概算。予約を作る 2（実測は SQL の 1 行。アラームの設定 1 行は数えられない）。 */
   scheduleCreate: 2,
   /** 概算（未実測）。予約の実行。取り消し（2 行）より多いので、こちらで数える。 */
@@ -155,7 +160,13 @@ function pruneRowsPerRun(deleteRows: "measured" | "structural" | "pessimistic"):
  * （失敗した送信は、1 日の 3 件に数えない。ntfy が失敗し続けると、毎回 3 件を送り直す）。
  */
 function fixedRowsPerRun(): number {
-  return ROWS.runlog + ROWS.sdkPatrol + ROWS.calendarState + DAILY_LIMIT * ROWS.outboxAttempt;
+  return (
+    ROWS.runlog +
+    ROWS.sdkPatrol +
+    ROWS.calendarState +
+    ROWS.llmProbe +
+    DAILY_LIMIT * ROWS.outboxAttempt
+  );
 }
 
 /** 受信箱の 1 件: 予定の変化として入り、取って、判定の取り消しを書き、結果を書く。 */
@@ -223,36 +234,38 @@ describe("書き込みの行数の最悪値（式）", () => {
   it("全部の step が同時に上限に張り付いても、削除を多めに 1 件 6 行と数えても、10 万行/日を超えない", () => {
     // README・docs/free-tier.md の表と同じ数字。設定を変えたら、文書も直す。
     expect(worstRowsPerDay("pessimistic")).toEqual({
-      fixed: 2_592,
+      fixed: 3_168,
       inbox: 21_120,
       judged: 21_021,
       approval: 24,
       prune: 46_080,
       calendarResync: 5_000,
-      total: 95_837,
+      total: 96_413,
     });
     expect(worstRowsPerDay("pessimistic").total).toBeLessThanOrEqual(FREE_ROWS_WRITTEN_PER_DAY);
   });
 
   it("削除を、表の行 + 索引の数（構造上の上限）で数えると、8 万行/日（余裕 2 割）に収まる", () => {
     expect(historyPruneRowsStructural()).toBe(265);
-    expect(worstRowsPerDay("structural")).toMatchObject({ prune: 29_088, total: 78_845 });
+    expect(worstRowsPerDay("structural")).toMatchObject({ prune: 29_088, total: 79_421 });
     expect(worstRowsPerDay("structural").total).toBeLessThanOrEqual(TARGET_ROWS_PER_DAY);
   });
 
-  it("削除を手元の実測（1 件 1 行）で数えると、約 5.7 万行/日", () => {
-    expect(worstRowsPerDay("measured")).toMatchObject({ prune: 7_680, total: 57_437 });
+  it("削除を手元の実測（1 件 1 行）で数えると、約 5.8 万行/日", () => {
+    expect(worstRowsPerDay("measured")).toMatchObject({ prune: 7_680, total: 58_013 });
   });
 
   it("並行する巡回: 余裕は、上限に張り付いた巡回の何本分か", () => {
     // 巡回 1 回が 30 秒を超えると、SDK が同じ巡回をもう 1 本始める。式の 96 回には入れていない。
-    // 余分な 1 本 = 巡回ごとの 27 + 受信箱 20 件 × 11 + 削除 80 行 × 6 = 727 行。
-    expect(extraRunRows()).toBe(727);
+    // 余分な 1 本 = 巡回ごとの 33 + 受信箱 20 件 × 11 + 削除 80 行 × 6 = 733 行。
+    expect(extraRunRows()).toBe(733);
     const spare = FREE_ROWS_WRITTEN_PER_DAY - worstRowsPerDay("pessimistic").total;
-    expect(spare).toBe(4_163);
-    expect(Math.floor(spare / extraRunRows())).toBe(5);
-    // 削除する行が無く、受信箱も空の巡回（ふだんの巡回）が余分に走ったときは、1 本 27 行。
-    expect(fixedRowsPerRun()).toBe(27);
+    expect(spare).toBe(3_587);
+    expect(Math.floor(spare / extraRunRows())).toBe(4);
+    // 削除する行が無く、受信箱も空の巡回（ふだんの巡回）が余分に走ったときは、多くて 1 本 33 行
+    // （巡回の記録 4 + 巡回の予約 10 + カレンダー 1 + LLM の試し 6 + 送り直し 12）。
+    expect(fixedRowsPerRun()).toBe(33);
+    expect(Math.floor(spare / fixedRowsPerRun())).toBe(108);
   });
 
   it("削除は流入に追いつく（1 日に消せる行数 ≧ 1 日に増える行数の上限）", () => {
