@@ -1,17 +1,23 @@
 import { env } from "cloudflare:workers";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { REJECTED_MESSAGE } from "../src/approval/http";
 import { createProposal, getProposal } from "../src/approval/proposals";
 import worker from "../src/index";
 import { messageFor } from "../src/outbox/messages";
 import { enqueueNotification } from "../src/outbox/outbox";
-import { inAgent } from "./runlog-helpers";
+import { inAgent, resetAgentData } from "./runlog-helpers";
 
 // 時計を止める前に、Agent を実時刻で起こしておく。止めた時計（過去の日時）で起こすと、
 // 15 分ごとの巡回の予約がその日時になり、テストが時計を進めたときにアラームの巡回が割り込む。
 beforeAll(async () => {
   await inAgent(AGENT_NAME, () => {});
+});
+
+// Agent は本番と同じ名前の 1 つ。テストごとに表を空に戻すので、単独でも、どの順でも通る
+// （通知の 1 日の上限も、前のテストの分を数えない）。
+beforeEach(async () => {
+  await inAgent(AGENT_NAME, resetAgentData);
 });
 
 afterEach(() => {
@@ -120,7 +126,7 @@ function sentActions(fetchMock: ReturnType<typeof ntfyMock>): SentAction[] {
   return body.actions as SentAction[];
 }
 
-// Worker の入口 → Agent（名前は本番と同じ）→ 巡回まで通す。状態を引き継ぐので、順に流す。
+// Worker の入口 → Agent（名前は本番と同じ）→ 巡回まで通す。
 describe("承認を配線した状態（Worker の入口から）", () => {
   it("巡回でボタン 3 つ付きの通知を送り、詳細 → 承認 → 次の巡回で準備タスクが 1 件", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -220,11 +226,9 @@ describe("承認を配線した状態（Worker の入口から）", () => {
 
   it("停止中に承認しても、再開までに予定が始まっていたら登録しない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    // 通知は 1 日 3 件まで。ここまでで 3 件送ったので、次の日の昼にする。
-    const nextNoon = new Date(NOON.getTime() + 24 * HOUR);
-    setNow(nextNoon);
+    setNow(NOON);
     const fetchMock = ntfyMock();
-    const startsAt = new Date(nextNoon.getTime() + 2 * HOUR);
+    const startsAt = new Date(NOON.getTime() + 2 * HOUR);
     const id = await propose("kakuu-event-4", startsAt);
     await patrolOnce();
     const approve = sentActions(fetchMock)[1]?.url ?? "";

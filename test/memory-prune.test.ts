@@ -16,6 +16,7 @@ import { claimEvent, deferEvent, enqueueEvent, finishEvent } from "../src/inbox/
 import { createCalendarJudgeHandler } from "../src/judge/handler";
 import { getActiveJudgment, readJudgmentRow, saveJudgment } from "../src/judge/store";
 import { memoryConfig, memoryStep, pruneHistory } from "../src/memory";
+import { prunePrepTasks } from "../src/memory/prune";
 import { outboxStep } from "../src/outbox/step";
 import type { PatrolContext } from "../src/patrol/run";
 import {
@@ -739,6 +740,25 @@ describe("マイグレーション 0010", () => {
       expect(count(storage, "inbox_events")).toBe(2);
       expect(pruneHistory(sql, NOON)).toMatchObject({ inboxEvents: 1, prepTasks: 1 });
       expect(inboxKeys(storage)).toEqual(["open"]);
+    });
+  });
+});
+
+describe("準備タスクの削除の境目（prunePrepTasks）", () => {
+  it("開始時刻ちょうどの行は消える。1 ms 後に始まる行は残る", async () => {
+    await start("prune-prep-boundary");
+    await inAgent("prune-prep-boundary", (storage) => {
+      const sql = storage.sql;
+      // どちらも、登録してから 90 日を過ぎている。違うのは予定の開始時刻だけ。
+      seedPrepTask(storage, "evt-now", OLD, NOON);
+      seedPrepTask(storage, "evt-next-ms", OLD, NOON + 1);
+
+      expect(prunePrepTasks(sql, NOON, NOON - RETENTION, 10)).toBe(1);
+      expect(prepEvents(storage)).toEqual(["evt-next-ms"]);
+
+      // 1 ms 進めば、残した行も消える。
+      expect(prunePrepTasks(sql, NOON + 1, NOON + 1 - RETENTION, 10)).toBe(1);
+      expect(prepEvents(storage)).toEqual([]);
     });
   });
 });

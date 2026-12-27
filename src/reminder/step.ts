@@ -4,7 +4,7 @@ import { findNotified } from "../memory/history";
 import { hasNotification, listPendingNotifications, withdrawNotification } from "../outbox/outbox";
 import type { PatrolStep } from "../patrol/run";
 import { readReminderConfig } from "./config";
-import { dueInboxStep, enqueueDue, hasDueEvent } from "./deliver";
+import { dueInboxStep, enqueueDue, hasDueEvent, isDueEventSettled } from "./deliver";
 import { queueReminder } from "./handler";
 import { planReminder } from "./time";
 import {
@@ -130,11 +130,12 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
         } else if (!hasDueEvent(sql, payload)) {
           enqueueDue(context.storage, payload);
           counts.due += 1;
-        } else if (notificationLost(sql, payload)) {
+        } else if (notificationLost(sql, payload) && isDueEventSettled(sql, payload)) {
           // いまの版で貯め直す。確かめてから貯めるまで await は無いので、並行に動いても 1 件。
           // 貯めた行が失敗で終われば、いまの版の行が残るので、繰り返さない。
-          queueReminder(context.storage, payload);
-          counts.requeued += 1;
+          // 未処理・処理中の `reminder.due` は、貯め直しでない（下の dueInboxStep か、取った側が貯める）。
+          // 数えるのは、実際に行を足したときだけ。
+          if (queueReminder(context.storage, payload)) counts.requeued += 1;
         }
       }
 

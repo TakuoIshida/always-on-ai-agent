@@ -40,8 +40,9 @@ export const handleReminderDue: InboxHandler = (event, context) => {
  * 通知 1 件を、確かめてから送信箱に貯める（handleReminderDue の中身）。
  * 突き合わせ（src/reminder/step.ts）も、抑止したあとで前の版の通知が届かずに終わった予定を
  * 貯め直すために、直に呼ぶ。await は無く、何回呼んでも通知は 1 件。
+ * 返すのは、この呼び出しで送信箱に行を足したか。
  */
-export function queueReminder(storage: DurableObjectStorage, payload: ReminderPayload): void {
+export function queueReminder(storage: DurableObjectStorage, payload: ReminderPayload): boolean {
   const now = new Date();
   const judgment = getActiveJudgment(storage.sql, payload.eventId);
   if (
@@ -51,11 +52,11 @@ export function queueReminder(storage: DurableObjectStorage, payload: ReminderPa
     judgment.timing !== payload.timing
   ) {
     logEvent("reminder", { result: "skipped", reason: "stale" });
-    return;
+    return false;
   }
   if (judgment.startsAt <= now.getTime()) {
     logEvent("reminder", { result: "skipped", reason: "started" });
-    return;
+    return false;
   }
 
   // 返答待ちの提案があるときだけ、承認のボタンを付ける。無ければボタン無しで通知する。
@@ -79,7 +80,7 @@ export function queueReminder(storage: DurableObjectStorage, payload: ReminderPa
       earlier: notified.status,
       relinked,
     });
-    return;
+    return false;
   }
 
   const { created } = enqueueNotification(
@@ -98,4 +99,5 @@ export function queueReminder(storage: DurableObjectStorage, payload: ReminderPa
     timing: payload.timing,
     buttons: proposalId !== undefined,
   });
+  return created;
 }

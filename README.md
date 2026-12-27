@@ -35,6 +35,8 @@ src/
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題と、例題を流す仕組み（`pnpm eval`）
 docs/free-tier.md       無料枠の数字と計算
+docs/llm.md             LLM の提供元・モデル・無料枠と、切り替えの決まり
+docs/google-calendar.md Google カレンダーの読み取り（OAuth の準備・巡回の動き・ログ）
 wrangler.jsonc          Worker と Durable Object の設定
 ```
 
@@ -58,12 +60,15 @@ pnpm install
 | 上の 4 つをまとめて                            | `pnpm check`          |
 | ローカル実行                                   | `pnpm dev`            |
 | 例題を実際の LLM に流す（人が流す）            | `pnpm eval`           |
-| デプロイの確認（接続しない）                   | `pnpm deploy:dry-run` |
+| ビルドの確認（接続しない）                     | `pnpm build`          |
+| 同上（前の名前）                               | `pnpm deploy:dry-run` |
 | デプロイ                                       | `pnpm run deploy`     |
 
 - `pnpm typecheck` は、先に `wrangler types` で `worker-configuration.d.ts`（`Env` の型）を作る。`wrangler.jsonc` を変えたら流し直す。
 - `pnpm deploy` は pnpm 自身のコマンドなので、デプロイは `pnpm run deploy` と書く。
-- CI（`.github/workflows/ci.yml`）は、PR と main への push で `pnpm install --frozen-lockfile`・`pnpm check`・`pnpm deploy:dry-run`・`EVAL_DRY_RUN=1 pnpm eval` を流す。Secrets を使わず、デプロイはしない。
+- `pnpm build` は `wrangler deploy --dry-run --outdir dist`。まとめるだけで、Cloudflare に接続しない。`pnpm deploy:dry-run` は `pnpm build` を呼ぶ（結果は同じ）。
+- 変更を出す前の検証は、`pnpm check`・`pnpm build`・`EVAL_DRY_RUN=1 pnpm eval`。
+- CI（`.github/workflows/ci.yml`）は、PR と main への push で `pnpm install --frozen-lockfile` のあと、`pnpm typecheck`・`pnpm lint`・`pnpm format:check`・`pnpm test`（`pnpm check` の中身。落ちたものが分かるように step を分けている）・`pnpm build`・`EVAL_DRY_RUN=1 pnpm eval` を流す。Secrets を使わず、デプロイはしない。
 - テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*`・`OPENROUTER_API_KEY`・`APPROVAL_SIGNING_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
 
 ## 定期実行
@@ -402,7 +407,10 @@ curl -sS -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary '' https:/
   - LLM の入力は 2,000 トークン前後の見積もり。判定の決まり（system の変わらない部分）が約 1,350 文字、予定の JSON が約 150 文字あり、指示に使えるのは 500 文字ほど（1 文字 ≒ 1 トークンと見た概算。トークン数は未確認）。
   - 判定の側は、指示を 1 行ずつ「- 」付きの箇条書きにしてから 1,000 文字で切る。500 文字なら、いちばん増える形（1 文字の行が 250 行）でも 999 文字で、切られない。保存した指示が、黙って途中までしか使われることは無い。
 - **制御文字**: 改行とタブは通す（改行は LF にそろえ、前後の空白は取る）。ほかの制御文字・幅の無い文字・向きを変える文字・私用領域の文字は、拒む（400。前の指示のまま）。見た目と中身が違う指示を保存させない。ZWJ でつないだ絵文字も、この決まりで拒まれる。UTF-8 でない本文も 400。
-- 応答は `{ instructions, chars, maxChars, updatedAt }`（`PUT` は `ok`・`changed` も）。拒んだときは `{ error, maxChars }`。
+- 応答（`updatedAt` は最後に書き換えた時刻の ISO 8601。一度も書いていなければ `null`）:
+  - `GET`: `{ instructions, chars, maxChars, updatedAt }`。指示の本文（`instructions`）を返すのは `GET` だけ。
+  - `PUT`（通ったとき）: `{ ok: true, changed, chars, maxChars, updatedAt }`。**本文は返さない。** `changed` は、保存した指示が変わったか（同じ本文なら `false` で、`updatedAt` は前のまま）。`chars` は、保存した形（改行を LF にそろえ、前後の空白を取ったもの）の文字数。
+  - `PUT`（拒んだとき）: `{ error, maxChars }`。`error` は `too_long`（413）・`invalid_characters`（400）・`invalid_encoding`（400）。
 - 書き換えの記録（いつ・何文字か）を `instruction_changes` に残す（90 日）。同じ本文の `PUT` は何も書かない。ログ（`"event":"instructions"`）は結果と文字数だけで、本文は出さない。
 - 停止中も書き換えられる（外へ何もしない）。
 
@@ -451,6 +459,8 @@ curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin
 - `status` は、通知が `pending`・`sending`・`sent`・`expired`・`failed`、承認が `pending`・`approved`・`rejected`・`invalidated`・`expired`。
 - **返さないもの**: 予定名・準備タスクの案・提案の ID（承認の URL の材料）・承認の URL・署名・トークン・送信箱の内部のキー（`dedupe_key`・`sequence_id`）・失敗の理由（`last_error`）・予定の版。
 - **上限は 500 件**（通知・承認・重複の組のそれぞれ）。超えたら新しい側の 500 件を返し、`truncated` の該当する項目が `true` になる（重複の組は、`sent`・`count` の多い側）。`duplicates` は、上限で落とした通知も含めて数える。通知は 1 日 3 件までなので、90 日でも約 270 件で収まる見込み。上限いっぱいでも応答は 250 KB ほど（見積もり）。
+- **`days` は、見たい期間より長めに指定する**: 重複の組は、範囲に入った通知だけで数える。組の片方が範囲の外（`since` より前に貯めた通知）だと、範囲の境目をまたぐ重複は出ない。
+- **同じ行の送り直しは、数に出ない**: 送信に失敗してやり直した通知は 1 行のままで、`count` も `sent` も 1。ntfy 側で二重に届いたかどうかは、この応答からは分からない。
 - 承認を返答した時刻で範囲に入れるので、提案の表は索引を使わずに全体を読む（行は 90 日で消えるので小さい）。通知は索引 `outbox_created` の範囲だけを読む。
 
 ### 同じ内容を繰り返し通知しない
@@ -467,13 +477,20 @@ curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin
 
 - 例: 予定名の言い回しを直した・説明を変えた（開始時刻は同じ）→ 判定し直すが、通知は 1 回のまま。開始時刻をずらした → もう一度通知する。
 - `failed` を数えない場合の二重: ntfy には届いたが応答が 8 回とも切れた通知のあとに版が変わると、もう 1 件届く。まれなので、届かないより届くほうを選んだ。
-- **貯め直し**: 新しい版の通知を貯めなかったあとで、前の版の通知が送り直しの上限で `failed` になることがある（送信が失敗し続けている間に版が変わった場合）。新しい版の `reminder.due` は処理済みで、受信箱には二度と入らない。巡回の突き合わせが、時刻を過ぎた「知らせる」の判定に、いまの版の通知の行も、同じ内容の通知（送れた・送信中・送信待ち）も無いことを見つけたら、いまの版で貯め直す（ログは `reminder_sync` の `requeued`）。貯め直した通知も `failed` で終われば、いまの版の行が残るので、それ以上は繰り返さない。予定が始まったあとは貯め直さない。
+- **貯め直し**: 新しい版の通知を貯めなかったあとで、前の版の通知が送り直しの上限で `failed` になることがある（送信が失敗し続けている間に版が変わった場合）。新しい版の `reminder.due` は処理済みで、受信箱には二度と入らない。巡回の突き合わせが、時刻を過ぎた「知らせる」の判定に、いまの版の通知の行も、同じ内容の通知（送れた・送信中・送信待ち）も無いことを見つけたら、いまの版で貯め直す（ログは `reminder_sync` の `requeued`。実際に送信箱に行を足した数。`reminder.due` が未処理・処理中のうちは、貯め直しに数えない）。貯め直した通知も `failed` で終われば、いまの版の行が残るので、それ以上は繰り返さない。予定が始まったあとは貯め直さない。
 - 貯め直しは、`reminder.due` を処理したときに判定が取り消されていて通知を貯めなかった予定（処理の前に消えて、同じ版のまま戻った予定）も拾う。一度も通知していないので、通知する。通知を貯めたあとに消えて同じ版のまま戻った予定は、いままでどおり通知しない。
 - LLM が版ごとに timing を変えると（例: `one_hour_before` → `evening_before`）、別の内容として通知する。
 - **送信待ち・送信中のまま版が変わったとき**: 突き合わせは、その通知を取り下げない（取り下げると、どちらの版でも通知されない）。ボタンの行き先だけを、新しい版の提案に付け替える。
 - **消えてから同じ ID で戻った予定**: 通知が送れていたら、戻っても通知しない（開始時刻と timing が同じなら）。送る前に消えて取り下げた通知は数えないので、版が進んで戻ったら通知する。同じ版のまま戻った予定は、いままでどおり通知しない（同じキーの通知は 1 件だけ）。
 - **並行・やり直し**: 「すでにあるかを確かめる → 貯める」は、`reminder.due` の処理の中で await を挟まずに行う。巡回が 2 本並んでも、予約の callback と巡回が同時に動いても、すり抜けない（テストで確認）。索引は UNIQUE にしていない（main では版ごとに 2 件送れていたので、いままでの行に重複がありうる）。
 - 版が変わるたびに、判定（LLM 1 回）と `reminder.due` の処理は動く。止めるのは、通知を貯めるところだけ。
+
+#### 既知の制限
+
+どちらも、今の動きをテストで固定している（`test/calendar.test.ts` の「控えが丸ごと失われたとき」、`test/memory.test.ts` の「同じ版の判定し直しと通知」）。
+
+- **控えを失うと、2 件目が届きうる**: カレンダーの控え（`calendar_events`・`calendar_sync_state`）が丸ごと失われると、「変更」で入った版と、世代が進んでから入った予定は、受信箱の重複の抑止で止まらず、同じ版のまま判定し直しになる。判定し直しが同じ timing なら通知は増えない。LLM が違う timing を答えると、別の内容として 2 件目が届く。
+- **送る前に取り下げた通知は、同じ版で戻っても貯め直さない**: 通知が送信待ちのうちに予定が消えると、通知を取り下げる。その予定が同じ版（`updated`）のまま戻って「知らせる」になっても、いまの版の行（取り下げ済み）と処理済みの `reminder.due` が残っているので、通知は届かない。新しい版で戻れば届く。
 
 #### 繰り返さない通知と承認（決めたこと）
 
@@ -556,6 +573,7 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ�
 - Secret `ADMIN_TOKEN` を `Authorization: Bearer …` で受け取る。値は `openssl rand -hex 32` などで作る。
 - 比較は、両方を SHA-256 にしてから `crypto.subtle.timingSafeEqual` で行う（時間が一定）。
 - `ADMIN_TOKEN` が未設定・空のときは、`/admin/*` をすべて拒む。
+- 設定値（`ADMIN_TOKEN`）は、前後の空白・改行を落としてから比べる（Secrets に貼るときに末尾の改行が付いても通る）。送られてきた側は緩めない: `Bearer ` のあとの、空白を含まない 1 語だけを読み、そのまま比べる。途中に空白のある設定値は、どの要求とも一致しない。
 - 失敗の応答は、理由（未設定・ヘッダなし・値の違い・パスが無い）によらず同じ 401。
 - 認証は Worker の入口で行う。失敗した要求は Durable Object を呼ばない（Durable Object のリクエスト枠 10 万/日を使わせない）。Workers のリクエスト枠（10 万/日）は、認証の前に 1 回分使う。
 
@@ -578,7 +596,12 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ�
 ### `GET /admin/status` の読み方
 
 - `patrols.successRate`: `ok ÷（ok + failed + aborted）`。停止中と実行中は数えない。
-- `patrols.longestGap`: 巡回の開始と開始の間でいちばん長い空白。期間の両端（期間の始まり→最初の巡回、最後の巡回→いま）も数える。止まったままなら伸び続ける。
+- `patrols.longestGap`: 巡回の開始と開始の間でいちばん長い空白。期間の両端（期間の始まり→最初の巡回、最後の巡回→いま）も数える。止まったままなら伸び続ける。数え方:
+  - 期間の始まり・期間内の巡回の開始時刻（`patrol_runs.started_at`）・いま、を時刻の順に並べ、隣どうしの差のいちばん大きいものを返す。同じ長さなら、古いほう。
+  - 見るのは開始時刻だけ。終了時刻と結果は見ない。成功・失敗・停止中（`paused`）・実行中・途中で落ちた行は、どれも 1 回の開始として数える。停止中も行が残るので、停止していた時間は空白にならない。
+  - 数えないもの: 行を書かない実行（通知の予約の callback）と、30 日で消えた行。
+  - `ms` は差（ミリ秒）、`minutes` はその分（0.1 分に丸める）、`from`・`to` は空白の両端（ISO 8601）。
+  - 巡回は 15 分ごと（`expectedIntervalSeconds` = 900）なので、動いていれば 15 分前後。大きく超えていたら、その `from`〜`to` の間、巡回が始まっていない。
 - 期間は直近 7 日。記録を始めて 7 日たっていない間は、最初の記録から数える（`patrols.window`）。
 - 返すのは数・時刻・step の名前・例外の種類・モデル ID だけ。予定名・payload・トークンは含めない。
 
@@ -683,18 +706,41 @@ Agent は起動のたびに、未適用の分だけを番号順に流す。適�
 - ローカル: `.dev.vars.example` を `.dev.vars` にコピーして値を入れる（`.dev.vars` は `.gitignore` 済み）。
 - Secrets を足したら、`.dev.vars.example` に名前だけを書く。
 
-いま使う Secrets は `OPENROUTER_API_KEY`（LLM の切り替え先。無ければ OpenRouter を呼ばない）と `ADMIN_TOKEN`（管理用の受け口。無ければ `/admin/*` をすべて拒む）。
+### Secrets の一覧（7 つ。`.dev.vars.example` と同じ）
 
-通知には `NTFY_TOPIC`（ntfy のトピック名。無ければ通知を送らず、送信箱に貯めたままにする）を使う。
+| 名前                   | 使う場所        | 無いとき                                                  |
+| ---------------------- | --------------- | --------------------------------------------------------- |
+| `OPENROUTER_API_KEY`   | `src/llm/`      | OpenRouter を呼ばない（Workers AI だけで判定する）        |
+| `NTFY_TOPIC`           | `src/outbox/`   | 通知を送らず、送信箱に貯めたままにする                    |
+| `GOOGLE_CLIENT_ID`     | `src/calendar/` | 3 つ揃うまで Google を呼ばない                            |
+| `GOOGLE_CLIENT_SECRET` | `src/calendar/` | 同上                                                      |
+| `GOOGLE_REFRESH_TOKEN` | `src/calendar/` | 同上                                                      |
+| `ADMIN_TOKEN`          | `src/admin/`    | `/admin/*` をすべて拒む                                   |
+| `APPROVAL_SIGNING_KEY` | `src/approval/` | 通知にボタンを付けず、承認の受け口（`/approval/*`）を拒む |
 
-Google カレンダーの巡回は `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`・`GOOGLE_REFRESH_TOKEN` を使う（揃うまで Google を呼ばない）。
+### 変数の一覧（`wrangler.jsonc` の `vars`。秘密でない値）
 
-承認には `APPROVAL_SIGNING_KEY`（署名の鍵。無ければ通知にボタンを付けず、承認の受け口はすべて拒む）を使う。
+| 名前                       | 既定                             | 中身                                                                           |
+| -------------------------- | -------------------------------- | ------------------------------------------------------------------------------ |
+| `LLM_PROVIDERS`            | `workers-ai,openrouter`          | LLM を試す順。`workers-ai` だけにすると、OpenRouter に何も送らない             |
+| `LLM_WORKERS_AI_MODEL`     | `@cf/google/gemma-4-26b-a4b-it`  | Workers AI のモデル                                                            |
+| `LLM_OPENROUTER_MODEL`     | `google/gemma-4-26b-a4b-it:free` | OpenRouter のモデル                                                            |
+| `LLM_TIMEOUT_SECONDS`      | `30`                             | 提供元 1 つあたりの時間切れ（秒）                                              |
+| `LLM_OPENROUTER_REASONING` | `omit`                           | OpenRouter に思考の指定を送るか（`omit` / `send`。[docs/llm.md](docs/llm.md)） |
+| `NTFY_SERVER_URL`          | `https://ntfy.sh`                | 通知の送信先のサーバー                                                         |
+| `CALENDAR_ID`              | `primary`                        | 読むカレンダーの ID                                                            |
+| `CALENDAR_LOOKAHEAD_DAYS`  | `7`                              | 先読みする日数（1〜31）                                                        |
+| `PUBLIC_BASE_URL`          | 空                               | この Worker の公開 URL の土台。https だけ。空なら通知にボタンを付けない        |
+| `REMINDER_EVENING_HOUR`    | `18`                             | 「前日の夕方」の通知の時（日本時間。7〜21 の整数）                             |
+
+- `PUBLIC_BASE_URL` は Secret でなく変数。承認のボタンを使うには、`APPROVAL_SIGNING_KEY`（Secret）と両方が要る（下の手順は「承認」の節）。デプロイ先の URL が決まってから `wrangler.jsonc` に書き、デプロイし直す。
+- 変数を変えたら、`pnpm typecheck`（`wrangler types`）を流し直す。
+- テストは、`vitest.config.ts` で `NTFY_*` に架空の値を入れ、`GOOGLE_*`・`OPENROUTER_API_KEY`・`APPROVAL_SIGNING_KEY`・`PUBLIC_BASE_URL` を空にする。
 
 ## デプロイ
 
 1. `pnpm exec wrangler login`（初回だけ）
-2. `pnpm check` と `pnpm deploy:dry-run` が通ることを確かめる。
+2. `pnpm check` と `pnpm build` が通ることを確かめる。
 3. Secrets を登録する（上の「Secrets」）。
 4. `pnpm run deploy`
 5. Agent を 1 回起こす。マイグレーションと巡回の予約が行われ、以降はアラームで 15 分ごとに起きる。
