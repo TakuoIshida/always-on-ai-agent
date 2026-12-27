@@ -4,7 +4,7 @@ import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import { migration as m0009 } from "../src/db/migrations/0009_inbox_defer";
-import { migration as m0012 } from "../src/db/migrations/0012_inbox_defer_tries";
+import { migration as m0012 } from "../src/db/migrations/0012_inbox_defer_seq";
 import { migrations } from "../src/db/migrations";
 import { type InboxConfig, inboxConfig } from "../src/inbox/config";
 import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
@@ -16,6 +16,7 @@ import {
   enqueueEvent,
   finishEvent,
   listRunnable,
+  MAX_DEFER_SEQ_QUERY,
   runnableQuery,
 } from "../src/inbox/store";
 import type { PatrolContext } from "../src/patrol/run";
@@ -718,7 +719,7 @@ describe("試して回した出来事は、回した列の後ろへ並べ直す�
           ["b", "c", "a"],
           // 回していない出来事が先。
           ["new", "c", "a", "b"],
-          // 試した回数が並んだら、古い順。
+          // 最後に試した出来事（c）が、いちばん後ろ。
           ["a", "b", "c"],
         ].flat(),
       );
@@ -749,13 +750,75 @@ describe("試して回した出来事は、回した列の後ろへ並べ直す�
       defer(2, true);
       defer(3, false);
 
-      expect(listRunnable(sql, ["test.note"], now, 20).map((row) => row.id)).toEqual([4, 3, 2, 1]);
+      expect(listRunnable(sql, ["test.note"], now, 20).map((row) => row.id)).toEqual([4, 3, 1, 2]);
       const plan = sql
         .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${runnableQuery(1)}`, now, "test.note", 20)
         .toArray()
         .map((row) => row.detail);
       expect(plan).toHaveLength(1);
       expect(plan[0]).toContain("inbox_events_open");
+      expect(
+        sql
+          .exec<{ id: number; defer_seq: number }>("SELECT id, defer_seq FROM inbox_events")
+          .toArray(),
+      ).toEqual([
+        { id: 1, defer_seq: 2 },
+        { id: 2, defer_seq: 3 },
+        { id: 3, defer_seq: 0 },
+        { id: 4, defer_seq: 0 },
+      ]);
+    });
+  });
+
+  it("最大値は索引の後ろから 1 行だけ読んで取る。開いている出来事が多くても、読む行数は増えない", async () => {
+    quiet();
+    await withInbox("defer-seq-max", ({ storage }) => {
+      const sql = storage.sql;
+      const now = Date.now();
+      const maxSeq = () => {
+        const cursor = sql.exec<{ defer_seq: number }>(MAX_DEFER_SEQ_QUERY);
+        const found = cursor.toArray()[0]?.defer_seq;
+        return { found, rowsRead: cursor.rowsRead };
+      };
+      // 回した出来事が無ければ、行を返さない。回していない出来事は読まない。
+      for (let index = 0; index < 30; index += 1) {
+        enqueueEvent(storage, { type: "test.note", dedupeKey: `new-${index}`, payload: null });
+      }
+      expect(maxSeq().found).toBeUndefined();
+
+      const defer = (id: number, tried: boolean) => {
+        const claim = claimEvent(sql, id, now, 60_000, 3);
+        if (claim.kind !== "claimed") throw new Error("unreachable");
+        const cursorBefore = maxSeq().found ?? 0;
+        expect(deferEvent(sql, claim.event, now, FAR, "Test_unavailable", tried)).toBe("deferred");
+        return cursorBefore;
+      };
+      for (let id = 1; id <= 20; id += 1) defer(id, id % 2 === 0);
+      // 済んだ出来事の値は見ない（開いている出来事の最大値 + 1）。
+      const plan = sql
+        .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${MAX_DEFER_SEQ_QUERY}`)
+        .toArray()
+        .map((row) => row.detail);
+      expect(plan).toHaveLength(1);
+      expect(plan[0]).toContain("inbox_events_open");
+      expect(maxSeq()).toEqual({ found: 10, rowsRead: 1 });
+
+      // 同じ出来事を続けて試しても、ほかの出来事を試しても、値は毎回いちばん大きくなる（重ならない）。
+      expect(defer(2, true)).toBe(10);
+      expect(defer(1, true)).toBe(11);
+      expect(defer(2, true)).toBe(12);
+      const seqs = sql
+        .exec<{ defer_seq: number }>(
+          "SELECT defer_seq FROM inbox_events WHERE defer_seq > 0 ORDER BY defer_seq",
+        )
+        .toArray()
+        .map((row) => row.defer_seq);
+      expect(new Set(seqs).size).toBe(seqs.length);
+      expect(seqs.at(-1)).toBe(13);
+
+      // 回した出来事がすべて済めば、最大値は残らない（値は増え続けない）。
+      sql.exec("UPDATE inbox_events SET status = 'done' WHERE defer_until IS NOT NULL");
+      expect(maxSeq().found).toBeUndefined();
     });
   });
 });
@@ -792,10 +855,10 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
     expect(m0009.id).toBe(9);
     await withInbox("migration-0009", ({ storage }) => {
       const sql = storage.sql;
-      // 0008 までの形に戻す（0002 が作った索引と、defer_until・defer_tries の無い表）。
+      // 0008 までの形に戻す（0002 が作った索引と、defer_until・defer_seq の無い表）。
       sql.exec("DROP INDEX inbox_events_open");
       sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_until");
-      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_tries");
+      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_seq");
       sql.exec(
         "CREATE INDEX inbox_events_open ON inbox_events (id) WHERE status IN ('pending', 'processing')",
       );
@@ -873,9 +936,9 @@ describe("マイグレーション 0012（行が入った DB に当てる）", (
     expect(m0012.id).toBe(12);
     await withInbox("migration-0012", ({ storage }) => {
       const sql = storage.sql;
-      // 0011 までの形に戻す（0009 が作った索引と、defer_tries の無い表）。
+      // 0011 までの形に戻す（0009 が作った索引と、defer_seq の無い表）。
       sql.exec("DROP INDEX inbox_events_open");
-      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_tries");
+      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_seq");
       sql.exec(
         `CREATE INDEX inbox_events_open ON inbox_events ((defer_until IS NOT NULL), id)
          WHERE status IN ('pending', 'processing')`,
@@ -903,14 +966,14 @@ describe("マイグレーション 0012（行が入った DB に当てる）", (
       expect(rows(storage)).toEqual(before);
       expect(
         sql
-          .exec<{ defer_tries: number }>("SELECT defer_tries FROM inbox_events ORDER BY id")
+          .exec<{ defer_seq: number }>("SELECT defer_seq FROM inbox_events ORDER BY id")
           .toArray()
-          .map((row) => row.defer_tries),
+          .map((row) => row.defer_seq),
       ).toEqual([0, 0, 0, 0, 0]);
       const index = sql
         .exec<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name = 'inbox_events_open'")
         .one().sql;
-      expect(index).toContain("defer_tries");
+      expect(index).toContain("defer_seq");
 
       // 作り直した索引で、開いている行だけを、今までの順（回していない → 回した、古い順）に読める。
       const cursor = sql.exec<{ id: number }>(runnableQuery(1), now, "test.note", 20);

@@ -10,7 +10,7 @@ import { migration as m0008 } from "./0008_memory";
 import { migration as m0009 } from "./0009_inbox_defer";
 import { migration as m0010 } from "./0010_prune_indexes";
 import { migration as m0011 } from "./0011_judgments_prune_index";
-import { migration as m0012 } from "./0012_inbox_defer_tries";
+import { migration as m0012 } from "./0012_inbox_defer_seq";
 
 /** 番号順。追加するときは、ファイルを 1 つ作り、ここに 1 行足す。 */
 export const migrations: readonly Migration[] = [

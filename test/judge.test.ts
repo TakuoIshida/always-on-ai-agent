@@ -1346,11 +1346,11 @@ describe("LLM の枠切れ・障害（ISH-327）", () => {
 });
 
 const isBad = (request: LlmRequest<Judgment>) => request.prompt.user.includes("架空の壊れた予定");
-const tries = (storage: DurableObjectStorage) =>
+const seqs = (storage: DurableObjectStorage) =>
   storage.sql
-    .exec<{ defer_tries: number }>("SELECT defer_tries FROM inbox_events ORDER BY id")
+    .exec<{ defer_seq: number }>("SELECT defer_seq FROM inbox_events ORDER BY id")
     .toArray()
-    .map((row) => row.defer_tries);
+    .map((row) => row.defer_seq);
 
 /** 壊れた予定だけ `provider_error`。ほかは「知らせる」。 */
 const onlyBadFails = () => fakeGenerate((request) => (isBad(request) ? "provider_error" : NOTIFY));
@@ -1396,7 +1396,7 @@ describe("1 件だけが毎回 LLM のエラーになる（ISH-332）", () => {
         { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
         { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
       ]);
-      expect(tries(storage)).toEqual([1, 0, 0]);
+      expect(seqs(storage)).toEqual([1, 0, 0]);
 
       // 2 回目: 呼んで回した 1 件は後ろへ回り、先に 2 件が判定される。その 1 件は数えずに回す。
       await step.run({ ...context });
@@ -1491,41 +1491,119 @@ describe("1 件だけが毎回 LLM のエラーになる（ISH-332）", () => {
     });
   });
 
-  it.each([
-    [10, 0.1],
-    [10, 0.3],
-    [10, 0.5],
-    [40, 0.1],
-    [40, 0.3],
-    [40, 0.5],
-  ])(
-    "提供元が成功と失敗を行き来しても、正常な予定は failed にならない（判定待ち %i 件、成功の確率 %f、96 巡回）",
-    async (count, successRate) => {
-      await withJudge(`flaky-${count}-${successRate * 10}`, async (storage, context) => {
+  const FLAKY_CASES = [1, 2, 3].flatMap((seed) =>
+    [0.1, 0.3, 0.5, 0.7, 0.9].flatMap((successRate) =>
+      [10, 40].flatMap((count) =>
+        [false, true].map((arriving) => ({ seed, successRate, count, arriving })),
+      ),
+    ),
+  );
+
+  it.each(FLAKY_CASES)(
+    "提供元が成功と失敗を行き来しても、正常な予定は failed にならない（seed $seed、成功の確率 $successRate、判定待ち $count 件、途中で入る: $arriving、96 巡回）",
+    async ({ seed, successRate, count, arriving }) => {
+      const name = `flaky-${seed}-${successRate * 10}-${count}-${arriving ? "in" : "fixed"}`;
+      await withJudge(name, async (storage, context) => {
         captureLogs();
-        const random = seededRandom(332 + count * 10 + successRate * 10);
+        const random = seededRandom(seed * 1000 + count + successRate * 10);
         let healthy = false;
         const fake = fakeGenerate(() =>
           healthy || random() < successRate ? NOTIFY : "provider_error",
         );
         const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
-        for (let index = 0; index < count; index += 1) {
-          enqueue(storage, payload("added", V1, { eventId: `evt-${index}` }));
+        let total = 0;
+        const add = () => {
+          enqueue(storage, payload("added", V1, { eventId: `evt-${total}` }));
+          total += 1;
+        };
+        for (let index = 0; index < count; index += 1) add();
+
+        for (let round = 0; round < 96; round += 1) {
+          // 3 巡回に 1 件、新しい予定が入る。
+          if (arriving && round % 3 === 0) add();
+          await step.run({ ...context });
         }
 
-        for (let round = 0; round < 96; round += 1) await step.run({ ...context });
-
-        // 失敗が混ざっていること（テストが空振りでないこと）と、failed が無く、回数に数えていないこと。
-        expect(llmCalls(storage).some((call) => call.failure === "provider_error")).toBe(true);
+        // 失敗が混ざっていること（テストが空振りでないこと。成功の確率が高い組は、全部成功しうる）。
+        if (successRate <= 0.5) {
+          expect(llmCalls(storage).some((call) => call.failure === "provider_error")).toBe(true);
+        }
+        // failed が無く、回数に数えていないこと。
         const rows = inboxRows(storage);
         expect(rows.filter((row) => row.status === "failed")).toEqual([]);
         expect(rows.every((row) => row.attempts === (row.status === "done" ? 1 : 0))).toBe(true);
 
         // LLM が戻ると、全件が判定される（巡回 1 回の上限は 20 件）。
         healthy = true;
-        for (let round = 0; round < 3; round += 1) await step.run({ ...context });
-        expect(statuses(storage)).toEqual(Array(count).fill("done"));
-        expect(judgmentRows(storage).map((row) => row.status)).toEqual(Array(count).fill("active"));
+        for (let round = 0; round < 4; round += 1) await step.run({ ...context });
+        expect(statuses(storage)).toEqual(Array(total).fill("done"));
+        expect(judgmentRows(storage).map((row) => row.status)).toEqual(Array(total).fill("active"));
+      });
+    },
+  );
+
+  // 障害で回り続けた正常な予定と、毎回エラーになる予定が混ざる場面。
+  // LLM が戻ってから、正常な予定がすべて判定されるまでの巡回の数は、多くて「エラーの予定の件数 + 1」。
+  // - healthy: 正常な予定の件数。poisons: 毎回エラーになる予定の件数。
+  // - before: エラーの予定が入る前の、障害の巡回の数。after: 入ったあとの、障害の巡回の数。
+  // - poisonFirst: エラーの予定を、正常な予定より先に入れる。
+  // - rounds: 実測（この作りで決まる値）。
+  it.each([
+    { healthy: 3, before: 60, poisons: 1, after: 0, poisonFirst: false, rounds: 2 },
+    { healthy: 3, before: 192, poisons: 1, after: 0, poisonFirst: false, rounds: 2 },
+    { healthy: 10, before: 96, poisons: 1, after: 0, poisonFirst: false, rounds: 2 },
+    { healthy: 3, before: 0, poisons: 1, after: 60, poisonFirst: true, rounds: 2 },
+    { healthy: 3, before: 30, poisons: 1, after: 30, poisonFirst: false, rounds: 2 },
+    { healthy: 3, before: 30, poisons: 1, after: 31, poisonFirst: false, rounds: 2 },
+    { healthy: 3, before: 60, poisons: 2, after: 0, poisonFirst: false, rounds: 3 },
+    { healthy: 3, before: 60, poisons: 3, after: 0, poisonFirst: false, rounds: 4 },
+    { healthy: 3, before: 30, poisons: 3, after: 30, poisonFirst: false, rounds: 4 },
+    { healthy: 3, before: 0, poisons: 3, after: 60, poisonFirst: true, rounds: 4 },
+  ])(
+    "障害 $before 巡回 → エラーの予定 $poisons 件（先に入れる: $poisonFirst）→ 障害 $after 巡回 → 復旧。正常な $healthy 件は $rounds 巡回で判定される",
+    async ({ healthy, before, poisons, after, poisonFirst, rounds }) => {
+      const name = `mixed-${healthy}-${before}-${poisons}-${after}-${poisonFirst ? "p" : "h"}`;
+      await withJudge(name, async (storage, context) => {
+        captureLogs();
+        let outage = true;
+        const fake = fakeGenerate((request) =>
+          outage || isBad(request) ? "provider_error" : NOTIFY,
+        );
+        const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+        const addHealthy = () => {
+          for (let index = 0; index < healthy; index += 1) {
+            enqueue(storage, payload("added", V1, { eventId: `evt-${index}` }));
+          }
+        };
+        const addPoisons = () => {
+          for (let index = 0; index < poisons; index += 1) {
+            enqueue(storage, payload("added", V1, bad(index)));
+          }
+        };
+        const healthyLeft = () =>
+          storage.sql
+            .exec<{ payload: string }>("SELECT payload FROM inbox_events WHERE status != 'done'")
+            .toArray()
+            .filter((row) => !row.payload.includes("架空の壊れた予定")).length;
+
+        if (poisonFirst) addPoisons();
+        addHealthy();
+        for (let round = 0; round < before; round += 1) await step.run({ ...context });
+        if (!poisonFirst) addPoisons();
+        for (let round = 0; round < after; round += 1) await step.run({ ...context });
+        expect(healthyLeft()).toBe(healthy);
+
+        outage = false;
+        let taken = 0;
+        while (healthyLeft() > 0 && taken < 300) {
+          await step.run({ ...context });
+          taken += 1;
+        }
+
+        expect(taken).toBeLessThanOrEqual(poisons + 1);
+        expect(taken).toBe(rounds);
+        expect(inboxRows(storage).filter((row) => row.status === "failed")).toEqual([]);
+        expect(inboxRows(storage).filter((row) => row.status === "pending")).toHaveLength(poisons);
       });
     },
   );
@@ -1551,7 +1629,7 @@ describe("1 件だけが毎回 LLM のエラーになる（ISH-332）", () => {
         ["pending", 0],
       ]);
       // 試す 1 件は、順番に回る。
-      expect(tries(storage)).toEqual([40, 40, 40]);
+      expect(seqs(storage)).toEqual([118, 119, 120]);
 
       answer = NOTIFY;
       await step.run({ ...context });
