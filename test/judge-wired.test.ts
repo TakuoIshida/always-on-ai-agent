@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { GOOGLE_CALENDAR_API, GOOGLE_TOKEN_URL } from "../src/calendar/google";
 import { CALENDAR_EVENT_CHANGED } from "../src/calendar/types";
@@ -7,11 +7,17 @@ import worker from "../src/index";
 import { inboxHandlers } from "../src/inbox/handlers";
 import { getActiveJudgment, listActiveNotifyJudgments } from "../src/judge";
 import type { StatusReport } from "../src/runlog/status";
-import { inAgent } from "./runlog-helpers";
+import { inAgent, resetAgent } from "./runlog-helpers";
 
 // 時計を止める前に、Agent を実時刻で起こしておく（test/approval-wired.test.ts と同じ理由）。
 beforeAll(async () => {
   await inAgent(AGENT_NAME, () => {});
+});
+
+// Agent は本番と同じ名前の 1 つ。テストごとに表と予約を起こした直後に戻すので、単独でも、どの順でも通る。
+// 前の段の状態が要るテストは、自分で arrange() を呼んで作る。
+beforeEach(async () => {
+  await inAgent(AGENT_NAME, resetAgent);
 });
 
 afterEach(() => {
@@ -128,6 +134,28 @@ function patrolOnce(ai: ReturnType<typeof fakeAi>): Promise<void> {
   });
 }
 
+/**
+ * 筋書きの巡回。arrange(n) が、先頭から n 段を順に流す（時刻は NOW からの分）。
+ * 追加 → 変更 → 勉強会の追加 → 削除。
+ */
+const STORY: readonly { minutes: number; items: Item[] }[] = [
+  { minutes: 0, items: [DENTIST_V1, LUNCH] },
+  { minutes: 30, items: [DENTIST_V2, LUNCH] },
+  { minutes: 45, items: [DENTIST_V2, LUNCH, SEMINAR] },
+  { minutes: 60, items: [LUNCH, SEMINAR] },
+];
+
+/** 筋書きの先頭から `stages` 段を流す。LLM を呼んだ回数を返す。 */
+async function arrange(stages: number): Promise<number> {
+  const ai = fakeAi();
+  for (const { minutes, items } of STORY.slice(0, stages)) {
+    setNow(new Date(NOW.getTime() + minutes * MINUTE));
+    mockGoogle(() => items);
+    await patrolOnce(ai);
+  }
+  return ai.calls.length;
+}
+
 type ProposalRow = { event_id: string; event_version: string; status: string; suggestions: string };
 
 function snapshot() {
@@ -169,7 +197,7 @@ describe("テストの LLM", () => {
   });
 });
 
-// カレンダー → 受信箱 → 判定 → 判定の保存と提案、を Agent の巡回で通す。状態を引き継ぐので、順に流す。
+// カレンダー → 受信箱 → 判定 → 判定の保存と提案、を Agent の巡回で通す。
 describe("配線した状態（Agent の巡回）", () => {
   it("calendar.event_changed の処理が登録されている", () => {
     expect(Object.keys(inboxHandlers)).toContain(CALENDAR_EVENT_CHANGED);
@@ -224,6 +252,7 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("変化の無い巡回では、LLM を呼ばない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await arrange(1)).toBe(2);
     setNow(new Date(NOW.getTime() + 15 * MINUTE));
     const ai = fakeAi();
     mockGoogle(() => [DENTIST_V1, LUNCH]);
@@ -236,6 +265,7 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("予定の変更 → 古い提案が無効になり、新しい提案ができる。判定は 1 件のまま", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await arrange(1)).toBe(2);
     setNow(new Date(NOW.getTime() + 30 * MINUTE));
     const ai = fakeAi();
     mockGoogle(() => [DENTIST_V2, LUNCH]);
@@ -258,6 +288,8 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("LLM の呼び出しが /admin/status の集計に出る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    // 追加で 2 回、変更で 1 回、LLM を呼んでいる。
+    expect(await arrange(2)).toBe(3);
     setNow(new Date(NOW.getTime() + 31 * MINUTE));
 
     const report = await status();
@@ -283,6 +315,7 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("停止中は、予定が増えていても LLM を呼ばない。再開すると判定する", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange(2);
     setNow(new Date(NOW.getTime() + 45 * MINUTE));
     const ai = fakeAi();
     const hosts = mockGoogle(() => [DENTIST_V2, LUNCH, SEMINAR]);
@@ -307,6 +340,8 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("予定の削除 → LLM を呼ばず、判定を取り消し、提案を無効にする", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange(3);
+    expect((await snapshot()).notify).toEqual(["evt-dentist"]);
     setNow(new Date(NOW.getTime() + 60 * MINUTE));
     const ai = fakeAi();
     mockGoogle(() => [LUNCH, SEMINAR]);
@@ -324,6 +359,9 @@ describe("配線した状態（Agent の巡回）", () => {
 
   it("LLM が失敗した巡回は、出来事をやり直しに残し、判定を作らない（黙るに倒さない）", async () => {
     const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    // 歯医者の予定は、いちど消えている。
+    await arrange(4);
+    expect((await snapshot()).dentist).toBeUndefined();
     setNow(new Date(NOW.getTime() + 75 * MINUTE));
     mockGoogle(() => [LUNCH, SEMINAR, DENTIST_V2]);
     const failing = {

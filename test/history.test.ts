@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { createProposal } from "../src/approval/proposals";
 import worker from "../src/index";
@@ -12,7 +12,7 @@ import {
   viewHistory,
 } from "../src/memory";
 import { enqueueNotification } from "../src/outbox/outbox";
-import { inAgent, logLines } from "./runlog-helpers";
+import { inAgent, logLines, resetAgentData } from "./runlog-helpers";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -562,8 +562,19 @@ function call(path: string, token: string | null = TOKEN): Promise<Response> {
   );
 }
 
+async function history(): Promise<HistoryView> {
+  const response = await call("/admin/history");
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
 // Worker の入口 → Agent（名前は本番と同じ）まで通す。
 describe("配線した状態（GET /admin/history）", () => {
+  // Agent は本番と同じ名前の 1 つ。テストごとに表を空に戻すので、単独でも、どの順でも通る。
+  beforeEach(async () => {
+    await inAgent(AGENT_NAME, resetAgentData);
+  });
+
   it("トークン無し・誤りは 401。Durable Object を呼ばない", async () => {
     const get = vi.spyOn(env.AlwaysOnAgent, "get");
     const getByName = vi.spyOn(env.AlwaysOnAgent, "getByName");
@@ -662,5 +673,44 @@ describe("配線した状態（GET /admin/history）", () => {
     const wide = (await (await call("/admin/history?days=90")).json()) as HistoryView;
     expect(wide.days).toBe(90);
     expect(wide.notifications.map((row) => row.eventId)).toEqual(["evt-wired-old", "evt-wired"]);
+  });
+  it("重複の組が既定の上限（500 組）を超えたら、受け口の応答の truncated.duplicates が true", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const limit = memoryConfig.historyLimit;
+    expect(limit).toBe(500);
+    const now = Date.now();
+    /** 同じ予定・同じ開始時刻・同じ timing の通知を 2 件（版だけが違う）貯める。 */
+    const addGroups = (from: number, to: number) =>
+      inAgent(AGENT_NAME, (storage) => {
+        for (let index = from; index < to; index += 1) {
+          for (const version of ["v1", "v2"]) {
+            notice(storage, {
+              eventId: `evt-dup-${String(index).padStart(3, "0")}`,
+              version,
+              startsAt: now + DAY,
+              createdAt: now - HOUR - index,
+            });
+          }
+        }
+      });
+    // ちょうど上限の組数なら、false。すべての組が返る。
+    await addGroups(0, limit);
+    const exact = await history();
+    expect(exact.limit).toBe(limit);
+    expect(exact.truncated).toEqual({ notifications: true, approvals: false, duplicates: false });
+    expect(exact.duplicates).toHaveLength(limit);
+    expect(exact.notifications).toHaveLength(limit);
+
+    // 1 組増えると、true。返る組は上限まで。
+    await addGroups(limit, limit + 1);
+    const cut = await history();
+    expect(cut.limit).toBe(limit);
+    expect(cut.truncated).toEqual({ notifications: true, approvals: false, duplicates: true });
+    expect(cut.duplicates).toHaveLength(limit);
+    expect(cut.duplicates.every((row) => row.count === 2 && row.sent === 2)).toBe(true);
+    // 同じ件数どうしなら、古い側を残す（いちばん新しい組が落ちる）。
+    const returned = new Set(cut.duplicates.map((row) => row.eventId));
+    expect(returned.has("evt-dup-500")).toBe(true);
+    expect(returned.has("evt-dup-000")).toBe(false);
   });
 });

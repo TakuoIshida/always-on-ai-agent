@@ -1,17 +1,24 @@
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { getAgentByName } from "agents";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { GOOGLE_CALENDAR_API, GOOGLE_TOKEN_URL } from "../src/calendar/google";
 import { messageFor } from "../src/outbox/messages";
 import { REMINDER_CALLBACK, type ReminderPayload } from "../src/reminder";
-import { inAgent, logLines } from "./runlog-helpers";
+import { inAgent, logLines, resetAgent } from "./runlog-helpers";
 
 // 時計を止める前に、Agent を実時刻で起こしておく（test/approval-wired.test.ts と同じ理由）。
 // 止める日時は実時刻より先にする。過去にすると、予約のアラームが実時間ですぐ鳴り続ける。
 beforeAll(async () => {
   await inAgent(AGENT_NAME, () => {});
+});
+
+// Agent は本番と同じ名前の 1 つ。テストごとに表と SDK の予約（通知の予約・巡回の次の時刻）を
+// 起こした直後に戻すので、単独でも、どの順でも通る。
+// 前の段の状態が要るテストは、自分で arrange…() を呼んで作る。
+beforeEach(async () => {
+  await inAgent(AGENT_NAME, resetAgent);
 });
 
 afterEach(() => {
@@ -175,8 +182,29 @@ function outbox() {
   );
 }
 
+/** 歯医者（1 時間前）と旅行（前日の夕方）の通知を予約した状態にする。 */
+async function arrangeScheduled(): Promise<void> {
+  setNow(jst("2027-03-10T09:00:00"));
+  mockFetch(() => [DENTIST, TRIP_V1, LUNCH]);
+  await patrolOnce();
+}
+
+/** そのあと、歯医者の通知がアラームで送られた状態にする。旅行の予約は残る。 */
+async function arrangeDentistSent(): Promise<void> {
+  await arrangeScheduled();
+  setNow(jst("2027-03-10T14:00:01"));
+  await fireAlarm();
+}
+
+/** そのあと、旅行の日付が変わり、予約し直した状態にする。 */
+async function arrangeTripMoved(): Promise<void> {
+  await arrangeDentistSent();
+  setNow(jst("2027-03-10T14:20:00"));
+  mockFetch(() => [DENTIST, TRIP_V2, LUNCH]);
+  await patrolOnce();
+}
+
 // カレンダー → 判定 → 予約（SDK の schedule）→ アラーム → 受信箱 → 送信箱 → ntfy、を Agent で通す。
-// 状態を引き継ぐので、順に流す。
 describe("通知の予約を配線した状態（Agent と SDK の予約）", () => {
   it("判定した巡回のうちに、通知の時刻で予約する（1 時間前 / 前日の夕方）", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -207,12 +235,15 @@ describe("通知の予約を配線した状態（Agent と SDK の予約）", ()
 
   it("時刻が来たら、アラームの中で送信まで終える（次の巡回を待たない）。同じ予約から 2 回送らない", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrangeScheduled();
     const sent = mockFetch(() => [DENTIST, TRIP_V1, LUNCH]);
     // 巡回のアラームを先に済ませ、次の巡回を 14:05 にする。
     setNow(jst("2027-03-10T13:50:00"));
     await fireAlarm();
     expect(sent).toEqual([]);
     const patrolsBefore = logLines(log).filter((line) => line.includes('"event":"patrol"')).length;
+    // arrangeScheduled の巡回と、いまのアラームの巡回。
+    expect(patrolsBefore).toBe(2);
 
     // 予約の 1 秒後。巡回はまだ来ない。
     setNow(jst("2027-03-10T14:00:01"));
@@ -245,10 +276,12 @@ describe("通知の予約を配線した状態（Agent と SDK の予約）", ()
 
   it("予定が変わると、古い予約を取り消して新しい時刻で予約し直す。古い予約の中身では通知しない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrangeDentistSent();
     setNow(jst("2027-03-10T14:20:00"));
     const sent = mockFetch(() => [DENTIST, TRIP_V2, LUNCH]);
-    const [old] = await reminders();
+    const [old, ...rest] = await reminders();
     if (!old) throw new Error("予約が無い");
+    expect([old.payload.eventId, rest]).toEqual(["evt-trip", []]);
 
     await patrolOnce();
 
@@ -267,6 +300,8 @@ describe("通知の予約を配線した状態（Agent と SDK の予約）", ()
 
   it("予定が消えると、予約を取り消す", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrangeTripMoved();
+    expect((await reminders()).map((item) => item.payload.eventId)).toEqual(["evt-trip"]);
     setNow(jst("2027-03-11T09:00:00"));
     mockFetch(() => [LUNCH]);
 
@@ -293,6 +328,11 @@ describe("通知の予約を配線した状態（Agent と SDK の予約）", ()
 
   it("予約が実行されずに消えても、次の巡回が拾って送る", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    // 急な予定の通知は、前の巡回で送り終えている。
+    setNow(jst("2027-03-11T10:00:00"));
+    const before = mockFetch(() => [LUNCH, SUDDEN]);
+    await patrolOnce();
+    expect(before).toHaveLength(1);
     setNow(jst("2027-03-11T10:30:00"));
     const sent = mockFetch(() => [LUNCH, SUDDEN, CHECKUP]);
     await patrolOnce();
