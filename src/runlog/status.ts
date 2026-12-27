@@ -32,6 +32,19 @@ export type StatusReport = {
     lastStartedAt: string | null;
     /** 失敗した step と例外の種類ごとの数。 */
     failures: { step: string; error: string; count: number }[];
+    /**
+     * 直近 24 時間の巡回が変えた、表の行数（追加・更新・削除。step ごとの rowsChanged の合計）。
+     * 書き込み枠（10 万行/日）の使いすぎに気づくための目安。課金の行数ではない:
+     * 索引の行、巡回の記録そのもの、巡回の外（通知の callback・承認・管理）の書き込みを含まない。
+     */
+    writes: {
+      window: { from: string; to: string };
+      /** 行数を記録した巡回の数（停止中の巡回と、記録の無い古い行は数えない）。 */
+      runs: number;
+      rowsChanged: number;
+      /** 巡回 1 回でいちばん多かった行数。 */
+      maxPerRun: number;
+    };
   };
   llm: {
     /** 見積もりの前提。実測ではない。 */
@@ -69,6 +82,8 @@ export function buildStatus(sql: SqlStorage, nowMs: number): StatusReport {
 
   const counts = { ok: 0, failed: 0, aborted: 0, paused: 0, running: 0 };
   const failures = new Map<string, { step: string; error: string; count: number }>();
+  const writesFromMs = Math.max(fromMs, nowMs - runlogConfig.writesWindowMs);
+  const writes = { runs: 0, rowsChanged: 0, maxPerRun: 0 };
   let gap = { ms: 0, from: fromMs, to: fromMs };
   let previous = fromMs;
   const edge = (to: number) => {
@@ -86,7 +101,19 @@ export function buildStatus(sql: SqlStorage, nowMs: number): StatusReport {
     if (row.outcome === "ok") counts.ok += 1;
     else if (row.outcome === "paused") counts.paused += 1;
     else counts.failed += 1;
-    for (const step of parseSteps(row.steps)) {
+    const steps = parseSteps(row.steps);
+    if (row.started_at >= writesFromMs) {
+      const changed = steps
+        .map((step) => step.rowsChanged)
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+      if (changed.length > 0) {
+        const total = changed.reduce((sum, value) => sum + value, 0);
+        writes.runs += 1;
+        writes.rowsChanged += total;
+        writes.maxPerRun = Math.max(writes.maxPerRun, total);
+      }
+    }
+    for (const step of steps) {
       if (step.status !== "failed") continue;
       const key = `${step.step}\n${step.error ?? ""}`;
       const entry = failures.get(key) ?? { step: step.step, error: step.error ?? "", count: 0 };
@@ -121,6 +148,7 @@ export function buildStatus(sql: SqlStorage, nowMs: number): StatusReport {
       },
       lastStartedAt: rows.length === 0 ? null : toIso(rows[rows.length - 1]!.started_at),
       failures: [...failures.values()],
+      writes: { window: { from: toIso(writesFromMs), to: toIso(nowMs) }, ...writes },
     },
     llm: {
       estimateBasis: {

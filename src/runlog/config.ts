@@ -13,6 +13,18 @@ export const runlogConfig = {
    * アラーム 1 回の実時間の上限（15 分。docs/free-tier.md）より長く動くことは無い。
    */
   staleRunMs: 15 * MINUTE_MS,
+  /**
+   * 巡回 1 回で、古い記録を表ごとに消す行数の上限。上限が無いと、長く止まっていたあとの 1 回が
+   * 30 日分をまとめて消し、書き込み枠（10 万行/日）を使う。残りは次の巡回で消す。
+   * 1 日に消せる行数（× 96 回）は、1 日に増える行数より多い:
+   * - patrol_runs 2 行/回: 増えるのは巡回 1 回に 1 行。
+   * - llm_calls 8 行/回 = 768 行/日: 増えるのは、LLM の無料枠で呼べる約 429 回 + 切り替えで失敗した
+   *   分（多くて 50）+ どの提供元も使えなかった巡回の 2 行 × 96 = 約 671 行/日。
+   * - control_events 2 行/回: 増えるのは、人が停止・再開した回数。
+   */
+  pruneLimits: { patrolRuns: 2, llmCalls: 8, controlEvents: 2 },
+  /** 書き込みの行数を集計する期間（GET /admin/status の patrols.writes）。無料枠の 1 日に合わせる。 */
+  writesWindowMs: DAY_MS,
 } as const;
 
 /**

@@ -12,7 +12,18 @@ export type StepRecord = {
   status: "ok" | "failed" | "skipped";
   error?: string;
   durationMs: number;
+  /**
+   * この step の間に、表の行が何行変わったか（追加・更新・削除。SQLite の total_changes() の差）。
+   * 索引の行は数えない。課金の行数（索引を含む）は、これより多い。
+   * step が待っている間に動いたほかの処理（通知の callback・承認）の分も入る。
+   */
+  rowsChanged?: number;
 };
+
+/** この接続で、表の行が変わった数の累計。行を読まない。接続を開き直すと 0 に戻るので、差だけを使う。 */
+function totalChanges(sql: SqlStorage): number {
+  return sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n;
+}
 
 /** 巡回の開始を 1 行入れ、その ID を返す。並行する巡回は、それぞれ別の行になる。 */
 export function startRun(sql: SqlStorage, nowMs: number): number {
@@ -47,16 +58,40 @@ export function recordPausedRun(sql: SqlStorage, nowMs: number): void {
   );
 }
 
-/** 保存期間より古い記録を消す。 */
+/**
+ * 保存期間より古い記録を消す。古い順に、表ごとに上限まで（runlogConfig.pruneLimits）。
+ * 残りは次の巡回で消す。
+ */
 export function pruneRunlog(
   sql: SqlStorage,
   nowMs: number,
   retentionMs: number = runlogConfig.retentionMs,
+  limits: {
+    patrolRuns: number;
+    llmCalls: number;
+    controlEvents: number;
+  } = runlogConfig.pruneLimits,
 ): void {
   const before = nowMs - retentionMs;
-  sql.exec("DELETE FROM patrol_runs WHERE started_at < ?", before);
-  sql.exec("DELETE FROM llm_calls WHERE at < ?", before);
-  sql.exec("DELETE FROM control_events WHERE at < ?", before);
+  sql.exec(
+    `DELETE FROM patrol_runs WHERE id IN (
+       SELECT id FROM patrol_runs WHERE started_at < ? ORDER BY started_at LIMIT ?)`,
+    before,
+    limits.patrolRuns,
+  );
+  sql.exec(
+    `DELETE FROM llm_calls WHERE id IN (
+       SELECT id FROM llm_calls WHERE at < ? ORDER BY at LIMIT ?)`,
+    before,
+    limits.llmCalls,
+  );
+  // 索引は無い。停止・再開は人の操作で、行は数えるほどしか無い。ID の順は、時刻の順と同じ。
+  sql.exec(
+    `DELETE FROM control_events WHERE id IN (
+       SELECT id FROM control_events WHERE at < ? ORDER BY id LIMIT ?)`,
+    before,
+    limits.controlEvents,
+  );
 }
 
 /**
@@ -95,15 +130,22 @@ export async function runRecordedPatrol(
         return;
       }
       const stepStartedMs = Date.now();
+      const changesBefore = totalChanges(sql);
       try {
         await step.run(stepContext);
-        records.push({ step: step.name, status: "ok", durationMs: Date.now() - stepStartedMs });
+        records.push({
+          step: step.name,
+          status: "ok",
+          durationMs: Date.now() - stepStartedMs,
+          rowsChanged: totalChanges(sql) - changesBefore,
+        });
       } catch (error) {
         records.push({
           step: step.name,
           status: "failed",
           error: safeErrorName(error),
           durationMs: Date.now() - stepStartedMs,
+          rowsChanged: totalChanges(sql) - changesBefore,
         });
         throw error;
       }
