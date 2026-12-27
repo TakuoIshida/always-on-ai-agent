@@ -732,7 +732,7 @@ describe("書き込みの行数の実測（枠切れで回す・控えを消す�
     const budget = EVENTS * ROWS_PER_INBOX_EVENT + ROWS.llmProbe;
     expect(first.steps.inbox).toBeLessThanOrEqual(budget);
     // 回した出来事は、何も判定していない。
-    expect(first.steps.reminder + second.steps.reminder).toBe(0);
+    expect([first.steps.reminder, second.steps.reminder]).toEqual([0, 0]);
   });
 
   it("消えた予定 1 件: 変化 5 行 + 世代 1 行。終わった予定の控え: 1 件 1 行", async () => {
