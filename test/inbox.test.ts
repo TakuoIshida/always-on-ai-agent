@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import { type InboxConfig, inboxConfig } from "../src/inbox/config";
 import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
+import { InboxDeferError } from "../src/inbox/defer";
 import { createInboxStep } from "../src/inbox/step";
 import { claimEvent, enqueueEvent, finishEvent, runnableQuery } from "../src/inbox/store";
 import type { PatrolContext } from "../src/patrol/run";
@@ -506,12 +507,169 @@ describe("受信箱の処理", () => {
           picked: 1,
           done: 0,
           retry: 1,
+          deferred: 0,
           failed: 0,
           skipped: 0,
           durationMs: expect.any(Number),
         },
       ]);
       expect(lines.join("\n")).not.toContain("secret");
+    });
+  });
+});
+
+describe("回数に数えずに次の巡回へ回す（ISH-327）", () => {
+  const FAR = Date.now() + 7 * 24 * 60 * 60_000;
+
+  it("InboxDeferError は回数に数えず、上限の回数を超えても「未処理」のまま。直れば完了する", async () => {
+    const log = quiet();
+    await withInbox("defer", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      let down = true;
+      let calls = 0;
+      const step = createInboxStep(
+        {
+          "test.note": () => {
+            calls += 1;
+            if (down) throw new InboxDeferError("Test_unavailable", FAR);
+          },
+        },
+        config({ maxAttempts: 2 }),
+      );
+
+      for (let round = 0; round < 5; round += 1) await step.run(context);
+      expect(calls).toBe(5);
+      expect(rows(storage)).toMatchObject([
+        { status: "pending", attempts: 0, lease_until: null, last_error: "Test_unavailable" },
+      ]);
+      const lines = log.mock.calls.map((call) => JSON.parse(String(call[0])));
+      expect(lines.filter((line) => line.event === "inbox_event").at(-1)).toEqual({
+        event: "inbox_event",
+        id: 1,
+        type: "test.note",
+        status: "deferred",
+        attempts: 0,
+        error: "Test_unavailable",
+      });
+      expect(lines.filter((line) => line.event === "inbox").at(-1)).toMatchObject({
+        deferred: 1,
+        retry: 0,
+        failed: 0,
+      });
+
+      down = false;
+      await step.run(context);
+      expect(rows(storage)).toMatchObject([{ status: "done", attempts: 1, last_error: null }]);
+    });
+  });
+
+  it("ふつうの例外は、回したあとでも今までどおり回数に数える", async () => {
+    quiet();
+    await withInbox("defer-then-fail", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      let defer = true;
+      const step = createInboxStep(
+        {
+          "test.note": () => {
+            if (defer) throw new InboxDeferError("Test_unavailable", FAR);
+            throw new RangeError("boom");
+          },
+        },
+        config({ maxAttempts: 2 }),
+      );
+
+      await step.run(context);
+      await step.run(context);
+      defer = false;
+      await step.run(context);
+      expect(rows(storage)).toMatchObject([{ status: "pending", attempts: 1 }]);
+      await step.run(context);
+      expect(rows(storage)).toMatchObject([
+        { status: "failed", attempts: 2, last_error: "RangeError" },
+      ]);
+    });
+  });
+
+  it("期限を過ぎた出来事は、処理を呼ばずに「失敗」にする", async () => {
+    quiet();
+    await withInbox("defer-expired", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      const now = Date.now();
+      let calls = 0;
+      const step = createInboxStep({
+        "test.note": () => {
+          calls += 1;
+          throw new InboxDeferError("Test_unavailable", now + 60_000);
+        },
+      });
+
+      await step.run(context);
+      expect(rows(storage)).toMatchObject([{ status: "pending", attempts: 0 }]);
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now + 60_000);
+      await step.run(context);
+
+      expect(calls).toBe(1);
+      expect(rows(storage)).toMatchObject([
+        { status: "failed", attempts: 0, lease_until: null, last_error: "DeferExpired" },
+      ]);
+    });
+  });
+
+  it("投げた時点で期限を過ぎていたら、回さずに「失敗」にする", async () => {
+    quiet();
+    await withInbox("defer-past", async (context) => {
+      const { storage } = context;
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "a", payload: null });
+      const step = createInboxStep({
+        "test.note": () => {
+          throw new InboxDeferError("Test_unavailable", Date.now() - 1);
+        },
+      });
+
+      await step.run(context);
+
+      expect(rows(storage)).toMatchObject([
+        { status: "failed", attempts: 1, last_error: "DeferExpired" },
+      ]);
+    });
+  });
+
+  it("回した出来事が件数の上限を埋めても、あとから入った出来事は同じ巡回で処理される", async () => {
+    quiet();
+    await withInbox("defer-order", async (context) => {
+      const { storage } = context;
+      for (let index = 0; index < 4; index += 1) {
+        enqueueEvent(storage, { type: "test.wait", dedupeKey: `w${index}`, payload: null });
+      }
+      let notes = 0;
+      const step = createInboxStep(
+        {
+          "test.wait": () => {
+            throw new InboxDeferError("Test_unavailable", FAR);
+          },
+          "test.note": () => void (notes += 1),
+        },
+        config({ maxEventsPerRun: 2 }),
+      );
+      await step.run(context);
+      await step.run(context);
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "n", payload: null });
+
+      await step.run(context);
+
+      expect(notes).toBe(1);
+      expect(rows(storage).map((row) => row.status)).toEqual([
+        "pending",
+        "pending",
+        "pending",
+        "pending",
+        "done",
+      ]);
     });
   });
 });

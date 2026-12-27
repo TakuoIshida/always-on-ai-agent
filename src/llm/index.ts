@@ -20,13 +20,46 @@ export type * from "./types";
  * 次の提供元に切り替える失敗。
  * invalid_response では切り替えない。OpenRouter の無料枠は 50 回/日で、
  * 形の崩れた応答のたびに使うと半日で尽きる。次の巡回で試し直す。
+ * empty_response（中身が null・空）と truncated（出力切れ）は切り替える。
+ * 答えそのものが無いので、同じ提供元を次の巡回で試しても同じになりやすい。
  */
 const SWITCH_ON: ReadonlySet<LlmFailureKind> = new Set<LlmFailureKind>([
   "rate_limit",
   "provider_error",
   "timeout",
   "not_configured",
+  "empty_response",
+  "truncated",
 ]);
+
+/** 提供元の側の失敗（枠切れ・障害・時間切れ）。入力を変えなくても、待てば直りうる。 */
+const OUTAGE: ReadonlySet<LlmFailureKind> = new Set<LlmFailureKind>([
+  "rate_limit",
+  "provider_error",
+  "timeout",
+]);
+
+/** 「使えなかった」に数える失敗。未設定の提供元は、呼べないので使えないのと同じ。 */
+const UNAVAILABLE: ReadonlySet<LlmFailureKind> = new Set<LlmFailureKind>([
+  ...OUTAGE,
+  "not_configured",
+]);
+
+/**
+ * 「どの提供元も使えなかった」失敗か。入力が原因の失敗と分けるために使う。
+ * - 試した提供元がすべて、枠切れ・障害・時間切れ・未設定で終わり、
+ * - そのうち 1 つ以上が、実際に呼んで枠切れ・障害・時間切れだった。
+ * 応答が返った提供元が 1 つでもあれば（形の崩れ・空・出力切れ）、入力が原因の失敗として扱う。
+ * 設定が読めない（config）・どこも設定していない（not_configured だけ）は、待っても直らないので含めない。
+ */
+export function isLlmUnavailable(result: Pick<LlmResult<unknown>, "ok" | "attempts">): boolean {
+  if (result.ok) return false;
+  const failures = result.attempts.map((entry) => entry.failure);
+  return (
+    failures.every((failure) => failure !== null && UNAVAILABLE.has(failure)) &&
+    failures.some((failure) => failure !== null && OUTAGE.has(failure))
+  );
+}
 
 /**
  * LLM を呼び、検証済みの値か、失敗（種類つき）を返す。例外は投げない。
