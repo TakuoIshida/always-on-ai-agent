@@ -27,6 +27,23 @@ export function hasDueEvent(sql: SqlStorage, payload: ReminderPayload): boolean 
   );
 }
 
+/**
+ * この通知の出来事の処理が、終わっているか（`done` か `failed`）。書き込まない。
+ * 未処理・処理中の出来事は、このあと受信箱の処理が通知を貯める。
+ */
+export function isDueEventSettled(sql: SqlStorage, payload: ReminderPayload): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM inbox_events
+         WHERE type = ? AND dedupe_key = ? AND status IN ('done', 'failed')`,
+        REMINDER_DUE,
+        reminderKey(payload),
+      )
+      .toArray().length > 0
+  );
+}
+
 /** 通知の出来事を受信箱に入れる。同じ予定・版・timing は 1 件だけ。 */
 export function enqueueDue(storage: DurableObjectStorage, payload: ReminderPayload): boolean {
   return enqueueEvent(storage, {

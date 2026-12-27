@@ -1468,3 +1468,71 @@ describe("レビューで見つかった場合", () => {
     });
   });
 });
+
+// ISH-330: 控えが丸ごと失われたとき（表の行が消えた・CALENDAR_ID を同じカレンダーの別の書き方に変えた）。
+// 受信箱の重複の抑止で止まるのは、最初の「追加」と同じキーになる予定だけ。
+// 止まらない分は判定し直しになり、通知は送信箱のキー（予定・版・timing）で止める
+// （test/memory.test.ts の「判定し直し」）。
+const hoursLater = (hours: number) => new Date(NOW.getTime() + hours * HOUR);
+const loseSnapshot = (storage: DurableObjectStorage) => {
+  storage.sql.exec("DELETE FROM calendar_events");
+  storage.sql.exec("DELETE FROM calendar_sync_state");
+};
+
+describe("控えが丸ごと失われたとき", () => {
+  it("世代 0 で「追加」として入った予定は、受信箱が止める（出来事は増えない）", async () => {
+    await withCalendar("lost-all-added", (storage) => {
+      const events = [event("evt-a"), event("evt-b")];
+      applyCalendarSync(storage, input(events));
+      loseSnapshot(storage);
+
+      const result = applyCalendarSync(storage, input(events, hoursLater(1)));
+
+      expect(result).toMatchObject({ added: 0, duplicates: 2 });
+      expect(inbox(storage)).toHaveLength(2);
+    });
+  });
+
+  it("「変更」で入った版と、世代が進んでから入った予定は、受信箱で止まらず「追加」がもう 1 件入る", async () => {
+    await withCalendar("lost-all-readded", (storage) => {
+      const v2 = "2027-01-18T00:10:00.000Z";
+      // evt-a は v1 で追加 → v2 に変更。evt-gone が消えて世代が 1 に進み、そのあと evt-c が入る。
+      applyCalendarSync(storage, input([event("evt-a"), event("evt-gone")]));
+      applyCalendarSync(
+        storage,
+        input([{ ...event("evt-a", v2), title: "架空の変更後" }, event("evt-gone")], hoursLater(1)),
+      );
+      applyCalendarSync(
+        storage,
+        input([{ ...event("evt-a", v2), title: "架空の変更後" }], hoursLater(2)),
+      );
+      const current = [{ ...event("evt-a", v2), title: "架空の変更後" }, event("evt-c")];
+      applyCalendarSync(storage, input(current, hoursLater(3)));
+      const before = inbox(storage).map((row) => row.dedupeKey);
+      expect(before).toEqual([
+        "evt-a:2027-01-10T01:00:00.000Z:added:g0",
+        "evt-gone:2027-01-10T01:00:00.000Z:added:g0",
+        `evt-a:${v2}:updated:g0`,
+        "evt-gone:2027-01-10T01:00:00.000Z:deleted:g0",
+        "evt-c:2027-01-10T01:00:00.000Z:added:g1",
+      ]);
+      loseSnapshot(storage);
+
+      const result = applyCalendarSync(storage, input(current, hoursLater(4)));
+
+      // 世代が 0 に戻るので、どちらも前のキーとぶつからない。
+      expect(result).toMatchObject({ added: 2, duplicates: 0 });
+      expect(
+        inbox(storage)
+          .map((row) => row.dedupeKey)
+          .slice(before.length),
+      ).toEqual([`evt-a:${v2}:added:g0`, "evt-c:2027-01-10T01:00:00.000Z:added:g0"]);
+
+      // 次の巡回からは、控えがあるので増えない。
+      expect(applyCalendarSync(storage, input(current, hoursLater(5)))).toMatchObject({
+        added: 0,
+        duplicates: 0,
+      });
+    });
+  });
+});

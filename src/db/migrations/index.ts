@@ -8,6 +8,7 @@ import { migration as m0006 } from "./0006_approval";
 import { migration as m0007 } from "./0007_judgments";
 import { migration as m0008 } from "./0008_memory";
 import { migration as m0009 } from "./0009_inbox_defer";
+import { migration as m0010 } from "./0010_prune_indexes";
 
 /** 番号順。追加するときは、ファイルを 1 つ作り、ここに 1 行足す。 */
 export const migrations: readonly Migration[] = [
@@ -20,4 +21,5 @@ export const migrations: readonly Migration[] = [
   m0007,
   m0008,
   m0009,
+  m0010,
 ];

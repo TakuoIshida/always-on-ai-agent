@@ -1,5 +1,6 @@
 import { logEvent } from "../log";
 import { memoryConfig } from "./config";
+import { pruneInboxEvents, prunePrepTasks } from "./prune";
 
 /**
  * 履歴。新しい表は持たず、いまある行をそのまま履歴として扱う。
@@ -53,7 +54,15 @@ export function findNotified(
     .toArray()[0];
 }
 
-export type PruneCounts = { notifications: number; approvals: number; instructionChanges: number };
+export type PruneCounts = {
+  notifications: number;
+  approvals: number;
+  instructionChanges: number;
+  /** 受信箱の済んだ行（done・failed）。 */
+  inboxEvents: number;
+  /** 登録した準備タスク。 */
+  prepTasks: number;
+};
 
 /**
  * 保存期間（90 日）を過ぎた履歴を消す。巡回のたびに呼ぶ。
@@ -63,9 +72,12 @@ export type PruneCounts = { notifications: number; approvals: number; instructio
  * - 通知と提案は、予定がすでに始まっている行だけを消す。始まっていない予定の行は、重複の抑止と
  *   承認に使うので、古くても残す（先読みは最長 31 日なので、ふつうは起きない）。
  *   始まった予定は、通知も承認もされない。消しても動きは変わらない。
- * - 読むのは、時刻の索引（outbox_created / proposals_created / instruction_changes_at）の
- *   古い側だけ。消す行が無ければ、何も書かない。
- * - 指示そのもの（instructions）と、登録した準備タスク（prep_tasks）は消さない。
+ * - 受信箱の済んだ行（done・failed）と、登録した準備タスクも、同じ条件で消す（src/memory/prune.ts）。
+ *   未処理・処理中の行は消さない。予定の開始時刻を引けない行は、90 日だけで消す。
+ *   どちらも提案の開始時刻を見るので、提案より先に消す。
+ * - 読むのは、時刻の索引（outbox_created / proposals_created / instruction_changes_at /
+ *   inbox_events_closed / prep_tasks_registered）の古い側だけ。消す行が無ければ、何も書かない。
+ * - 指示そのもの（instructions）と、判定（judgments。予定名も案も持たない）は消さない。
  */
 export function pruneHistory(
   sql: SqlStorage,
@@ -74,6 +86,8 @@ export function pruneHistory(
 ): PruneCounts {
   const before = nowMs - (options.retentionMs ?? memoryConfig.retentionMs);
   const limit = options.limit ?? memoryConfig.pruneLimit;
+  const inboxEvents = pruneInboxEvents(sql, nowMs, before, limit);
+  const prepTasks = prunePrepTasks(sql, nowMs, before, limit);
   const notifications = sql
     .exec(
       `DELETE FROM outbox WHERE id IN (
@@ -108,8 +122,10 @@ export function pruneHistory(
       limit,
     )
     .toArray().length;
-  const counts = { notifications, approvals, instructionChanges };
-  if (notifications + approvals + instructionChanges > 0) logEvent("memory_prune", counts);
+  const counts = { notifications, approvals, instructionChanges, inboxEvents, prepTasks };
+  if (notifications + approvals + instructionChanges + inboxEvents + prepTasks > 0) {
+    logEvent("memory_prune", counts);
+  }
   return counts;
 }
 

@@ -14,6 +14,8 @@
 | OAuth        | https://developers.google.com/identity/protocols/oauth2                       |
 | OAuth 更新   | https://developers.google.com/identity/protocols/oauth2/web-server#offline    |
 | OAuth 手元用 | https://developers.google.com/identity/protocols/oauth2/native-app            |
+| 公開の対象   | https://support.google.com/cloud/answer/15549945                              |
+| 始め方       | https://support.google.com/cloud/answer/15544987                              |
 
 ## 最初の同意（人が 1 回だけ行う）
 
@@ -21,7 +23,10 @@ Worker は同意の画面も受け口も持たない。手元でリフレッシ�
 
 1. Google Cloud のコンソールでプロジェクトを作り、Google Calendar API を有効にする。
 2. OAuth の同意画面を作る。対象は自分の Google アカウントだけ。
-   - **公開ステータスが「テスト」のままだと、リフレッシュトークンは 7 日で失効する**（OAuth: ユーザーの種類が外部で、公開ステータスが Testing のプロジェクト）。「1 週間、止まらずに動く」に届かないので、「本番」に切り替えるか、7 日ごとに取り直す。どちらにするかは人が決める。
+   - **公開ステータスが「テスト」のままだと、リフレッシュトークンは 7 日で失効する**（OAuth: ユーザーの種類が外部で、公開ステータスが Testing のプロジェクト）。「1 週間、止まらずに動く」に届かないので、次のどれかにする。どれにするかは人が決める。
+     - 新しく作るなら **Personal mode**（下の「Personal mode」）。7 日の失効の対象外と書かれている。
+     - 「本番」に切り替える。
+     - 7 日ごとに取り直す。
 3. OAuth クライアント ID を「デスクトップ アプリ」で作り、クライアント ID とクライアントの秘密を控える。
 4. ブラウザで次の URL を開き、自分のアカウントで同意する（`<CLIENT_ID>` を置き換える）。スコープは読み取りの `calendar.events.readonly` だけ。
 
@@ -48,12 +53,25 @@ Worker は同意の画面も受け口も持たない。手元でリフレッシ�
    ```
 
 - スコープ: 予定の一覧が受け付けるスコープのうち、指定の 2 つでは `calendar.events.readonly`（すべてのカレンダーの予定を見る）が `calendar.readonly`（カレンダーの一覧・設定も読める）より狭い。`calendar.events.readonly` を使う。`calendar.events.owned.readonly`（自分が持つカレンダーの予定だけ）は、さらに狭い候補。実接続では未確認。
-- 手元用の OAuth は PKCE を勧めている。上の手順は 1 回きりの手作業なので付けていない。
+- **上の手順 4〜6 は PKCE を付けていない。** 公式（OAuth 手元用）は、デスクトップ アプリに PKCE（`code_challenge` / `code_verifier`）を勧めている。上は 1 回きりの手作業として書いた簡略な形で、実際には流していない。`docs/setup.md`（別の変更で足す、人が行う手順の文書）ができたら、認可コードの取り方はそちらを正とする。
 - リフレッシュトークンは、取り消し・6 か月の未使用・同じクライアントで 100 個を超える発行、でも失効する（OAuth）。
+
+### Personal mode（7 日の失効を避ける選択肢）
+
+2026-12-27 に、公式のヘルプ（公開の対象・始め方）で読んだ範囲。**実際のコンソールでは試していない（未確認）。**
+
+- 作った本人の Google アカウントだけが同意できるアプリの形。ほかのアカウントは `client_user_mismatch` のエラーになる（始め方）。
+- OAuth の審査が要らず、ユーザー数の上限と、**テスト ユーザーの 7 日の失効の対象外**と書かれている（公開の対象・始め方）。未確認のアプリの警告画面も出ないと書かれている（始め方）。
+- **新しくアプリを設定するときに 1 回だけ選べる。** 選んだあとは「外部」「内部」に変えられない。すでに「外部」「内部」で作ったプロジェクトを Personal に切り替えることもできない（その場合は、プロジェクトを作り直す）。
+- 選ぶ場所は、Personal mode の入口のページ（`console.cloud.google.com/auth/overview/personal`）。プロジェクトと、アプリの種類（デスクトップ アプリなど）を選ぶと、OAuth クライアントが一緒に作られる（始め方）。上の手順 2・3 の代わりになる。
+- 未確認:
+  - `calendar.events.readonly` のスコープを Personal mode で使えるか。ヘルプは、スコープごとの制限を書いていない。
+  - Personal mode のリフレッシュトークンが、実際に 7 日を過ぎても使えるか。ヘルプは「7 日の失効の対象外」と書くが、「リフレッシュトークン」という語では書いていない。
+  - 6 か月の未使用などの、ほかの失効の条件が同じか。
 
 ### リフレッシュトークンが失効したとき
 
-- 公開ステータスが Testing のままなら、同意から 7 日で失効する。
+- 公開ステータスが Testing のままなら、同意から 7 日で失効する（Personal mode は対象外と書かれている。上の節）。
 - ログの見え方: 巡回のたびに次の行が出て、巡回の記録（`GET /admin/status` の `patrols.failures`）に `calendar` / `CalendarTokenError` が積まれる。受信箱と通知は動き続けるが、予定の変化は入らなくなる。
 
   ```json

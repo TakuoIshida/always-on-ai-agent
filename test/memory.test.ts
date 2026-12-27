@@ -33,6 +33,7 @@ import {
   reminderOutboxKey,
   reminderTime,
 } from "../src/reminder";
+import { enqueueDue } from "../src/reminder/deliver";
 import { inAgent, logLines } from "./runlog-helpers";
 
 declare global {
@@ -1051,6 +1052,8 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         notifications: 1,
         approvals: 1,
         instructionChanges: 1,
+        inboxEvents: 0,
+        prepTasks: 0,
       });
       expect(keys(storage, "outbox")).toEqual(["exact", "recent"]);
       expect(keys(storage, "proposals")).toEqual(["exact", "recent"]);
@@ -1066,6 +1069,8 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         notifications: 1,
         approvals: 1,
         instructionChanges: 1,
+        inboxEvents: 0,
+        prepTasks: 0,
       });
       expect(keys(storage, "outbox")).toEqual(["recent"]);
     });
@@ -1083,10 +1088,12 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         notifications: 0,
         approvals: 0,
         instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
       });
       expect(count().written).toBe(0);
-      // 実測 9 行（1 文あたり 3 行。表の大きさによらない）。
-      expect(count().read).toBeLessThanOrEqual(9);
+      // 実測 13 行（表の大きさによらない）。
+      expect(count().read).toBeLessThanOrEqual(13);
     });
   });
 
@@ -1113,11 +1120,25 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         approvals: 0,
       });
     });
-    expect(memoryConfig.pruneLimit).toBe(50);
+    expect(memoryConfig.pruneLimit).toBe(30);
     const lines = logLines(log).filter((line) => line.includes('"event":"memory_prune"'));
     expect(lines.map((line) => JSON.parse(line))).toEqual([
-      { event: "memory_prune", notifications: 5, approvals: 5, instructionChanges: 0 },
-      { event: "memory_prune", notifications: 2, approvals: 2, instructionChanges: 0 },
+      {
+        event: "memory_prune",
+        notifications: 5,
+        approvals: 5,
+        instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
+      },
+      {
+        event: "memory_prune",
+        notifications: 2,
+        approvals: 2,
+        instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
+      },
     ]);
   });
 
@@ -1143,7 +1164,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
     });
   });
 
-  it("登録した準備タスク・判定・受信箱・巡回の記録は消さない", async () => {
+  it("判定・指示・未処理の受信箱は消さない。準備タスクと受信箱の済んだ行は、同じ条件で消す", async () => {
     await start("memory-prune-scope");
     await inAgent("memory-prune-scope", (storage) => {
       const sql = storage.sql;
@@ -1153,23 +1174,36 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
       handleReminderDue(dueEvent(payload), contextFor(storage));
       const proposalId = outboxRows(storage)[0]!.proposal_id!;
       applyResponse(storage, { proposalId, action: "approve" }, new Date(old));
-      sql.exec(
-        "INSERT INTO inbox_events (type, dedupe_key, payload, status, created_at, updated_at) VALUES ('x', 'k', '{}', 'done', ?, ?)",
-        old,
-        old,
-      );
+      const at = new Date(old).toISOString();
+      for (const status of ["done", "pending"]) {
+        sql.exec(
+          "INSERT INTO inbox_events (type, dedupe_key, payload, status, created_at, updated_at) VALUES ('x', ?, '{}', ?, ?, ?)",
+          status,
+          status,
+          at,
+          at,
+        );
+      }
       vi.setSystemTime(NOON);
       const before = (table: string) =>
         sql.exec<{ n: number }>(`SELECT count(*) AS n FROM ${table}`).one().n;
-      const counts = Object.fromEntries(
-        ["prep_tasks", "judgments", "inbox_events", "instructions"].map((t) => [t, before(t)]),
-      );
+      const counts = Object.fromEntries(["judgments", "instructions"].map((t) => [t, before(t)]));
+      expect(before("prep_tasks")).toBe(1);
 
-      expect(pruneHistory(sql, NOON)).toMatchObject({ notifications: 1, approvals: 1 });
+      expect(pruneHistory(sql, NOON)).toEqual({
+        notifications: 1,
+        approvals: 1,
+        instructionChanges: 0,
+        inboxEvents: 1,
+        prepTasks: 1,
+      });
 
       for (const [table, n] of Object.entries(counts))
         expect([table, before(table)]).toEqual([table, n]);
-      expect(counts.prep_tasks).toBe(1);
+      expect(before("prep_tasks")).toBe(0);
+      expect(sql.exec("SELECT dedupe_key AS k FROM inbox_events").toArray()).toEqual([
+        { k: "pending" },
+      ]);
       // 提案が消えても、残った判定と通知の処理は壊れない（ボタン無しで扱う）。
       expect(getProposal(sql, proposalId)).toBeUndefined();
     });
@@ -1317,7 +1351,192 @@ describe("無料枠（書き込みの行数）", () => {
       expect(lookup).toEqual({ read: 1, written: 0 });
       // 通知 2 件と提案 1 件の削除。SQLite が数えるのは 1 件 1 行（README では索引の分を多めに見る）。
       expect(prune.written).toBe(3);
-      expect(pruneNothing).toEqual({ read: 9, written: 0 });
+      expect(pruneNothing).toEqual({ read: 13, written: 0 });
     });
+  });
+});
+
+// ISH-330。判定し直し = 同じ版の予定に、新しい出来事（受信箱の ID が大きい）で判定を書き直すこと。
+// 控えが丸ごと失われた「追加」と、消えて同じ版のまま戻った「追加」の、どちらでも起きる
+// （判定の処理は、前の判定を取り消してから LLM に聞き直す）。
+/** 同じ版（V1）のまま、前の判定を取り消す（判定の処理が LLM の前に書く行）。 */
+const cancelSameVersion = (storage: DurableObjectStorage, startsAt: number, seq: number) =>
+  cancelJudgment(storage.sql, target({ eventId: "evt-a", startsAt, seq }), Date.now());
+
+describe("同じ版の判定し直しと通知（今の動き）", () => {
+  it("送れたあとに、同じ版・同じ timing で判定し直しても、通知は増えない（送信箱のキーで止まる）", async () => {
+    await start("rejudge-same-sent");
+    const fetchMock = ntfyMock();
+    await inAgent("rejudge-same-sent", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = NOON + 30 * MINUTE;
+      notify(storage, { eventId: "evt-a", startsAt });
+      await reminderAndOutbox(storage, scheduler);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 取り消しと判定し直しの間に巡回が挟まっても（LLM が使えず、次の巡回へ回した場合）、同じ。
+      cancelSameVersion(storage, startsAt, 2);
+      await reminderAndOutbox(storage, scheduler);
+      notify(storage, { eventId: "evt-a", startsAt, seq: 2 });
+      await reminderAndOutbox(storage, scheduler);
+      vi.setSystemTime(NOON + 15 * MINUTE);
+      await reminderAndOutbox(storage, scheduler);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["sent"]);
+      expect(
+        storage.sql
+          .exec("SELECT count(*) AS n FROM inbox_events WHERE type = ?", REMINDER_DUE)
+          .one(),
+      ).toEqual({ n: 1 });
+    });
+  });
+
+  it("通知の時刻より前に判定し直しても、通知は 1 件", async () => {
+    await start("rejudge-same-before-due");
+    const fetchMock = ntfyMock();
+    await inAgent("rejudge-same-before-due", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = NOON + 2 * HOUR;
+      notify(storage, { eventId: "evt-a", startsAt });
+      await reminderAndOutbox(storage, scheduler);
+      cancelSameVersion(storage, startsAt, 2);
+      await reminderAndOutbox(storage, scheduler);
+      const again = notify(storage, { eventId: "evt-a", startsAt, seq: 2 });
+      await reminderAndOutbox(storage, scheduler);
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+      expect((await scheduler.list()).map((item) => item.payload)).toEqual([again]);
+
+      vi.setSystemTime(again.at);
+      await onReminderDue(contextFor(storage), again);
+      await reminderAndOutbox(storage, scheduler);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["sent"]);
+    });
+  });
+
+  it("【止まらない】送れたあとに、同じ版で timing だけ違う判定になると、もう 1 件届く", async () => {
+    // 翌日 10:00 開始の予定を、前日の夕方に通知済み。判定し直しで LLM が「1 時間前」と答えた場合。
+    const now = jst("2027-05-10T18:30:00");
+    await start("rejudge-other-timing", now);
+    const fetchMock = ntfyMock();
+    await inAgent("rejudge-other-timing", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = jst("2027-05-11T10:00:00");
+      notify(storage, { eventId: "evt-a", startsAt, timing: "evening_before" });
+      await reminderAndOutbox(storage, scheduler);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const again = notify(storage, {
+        eventId: "evt-a",
+        startsAt,
+        timing: "one_hour_before",
+        seq: 2,
+      });
+      await reminderAndOutbox(storage, scheduler);
+      vi.setSystemTime(again.at);
+      await reminderAndOutbox(storage, scheduler);
+
+      // timing が違う通知は「別の内容」として扱う（findNotified は timing まで見る）。
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(outboxRows(storage).map((row) => [row.status, row.timing])).toEqual([
+        ["sent", "evening_before"],
+        ["sent", "one_hour_before"],
+      ]);
+    });
+  });
+
+  it("【届かない】送る前に取り下げた通知は、同じ版で判定し直しても貯め直さない", async () => {
+    await start("rejudge-same-withdrawn");
+    const fetchMock = ntfyMock();
+    await inAgent("rejudge-same-withdrawn", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = NOON + 30 * MINUTE;
+      // 通知を貯めたが、まだ送っていない（夜間・1 日の上限・送信の失敗で持ち越した状態）。
+      notify(storage, { eventId: "evt-a", startsAt });
+      await createReminderStep().run(contextFor(storage, scheduler));
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["pending"]);
+
+      // 予定が消えた（または判定し直しが次の巡回に回った）。送信待ちの通知を取り下げる。
+      cancelSameVersion(storage, startsAt, 2);
+      await reminderAndOutbox(storage, scheduler);
+      expect(outboxRows(storage).map((row) => [row.status, row.last_error])).toEqual([
+        ["expired", "withdrawn"],
+      ]);
+
+      // 同じ版のまま戻り、「知らせる」になった。
+      notify(storage, { eventId: "evt-a", startsAt, seq: 3 });
+      await reminderAndOutbox(storage, scheduler);
+      vi.setSystemTime(NOON + 15 * MINUTE);
+      await reminderAndOutbox(storage, scheduler);
+
+      // いまの版の行（取り下げ済み）と、処理済みの reminder.due が残っているので、貯め直しも
+      // 受信箱への入れ直しも起きない。新しい版で戻った場合は届く（上の「新しい版で戻ったら」）。
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+      expect(outboxRows(storage).map((row) => [row.status, row.last_error])).toEqual([
+        ["expired", "withdrawn"],
+      ]);
+    });
+  });
+});
+
+const requeuedTotal = (log: { mock: { calls: unknown[][] } }) =>
+  logLines(log)
+    .filter((line) => line.includes('"event":"reminder_sync"'))
+    .map((line) => (JSON.parse(line) as { requeued: number }).requeued)
+    .reduce((sum, n) => sum + n, 0);
+
+describe("reminder_sync の requeued（ISH-330）", () => {
+  it("未処理の reminder.due が残っている予定は、貯め直しに数えない（通知は 1 件）", async () => {
+    const log = await start("requeued-open-due");
+    const fetchMock = ntfyMock();
+    await inAgent("requeued-open-due", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = NOON + 30 * MINUTE;
+      const payload = notify(storage, { eventId: "evt-a", startsAt });
+      // 予約の callback が受信箱に入れたあと、処理の前に止まった。
+      expect(enqueueDue(storage, payload)).toBe(true);
+
+      await reminderAndOutbox(storage, scheduler);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["sent"]);
+      expect(
+        storage.sql
+          .exec("SELECT status, attempts FROM inbox_events WHERE type = ?", REMINDER_DUE)
+          .toArray(),
+      ).toEqual([{ status: "done", attempts: 1 }]);
+    });
+    expect(requeuedTotal(log)).toBe(0);
+    expect(logLines(log).filter((line) => line.includes('"result":"duplicate"'))).toEqual([]);
+  });
+
+  it("ほかの巡回が処理中の reminder.due も、貯め直しに数えない。失敗で終わったら貯め直す", async () => {
+    const log = await start("requeued-processing-due");
+    const fetchMock = ntfyMock();
+    await inAgent("requeued-processing-due", async (storage) => {
+      const scheduler = fakeScheduler();
+      const startsAt = NOON + 30 * MINUTE;
+      const payload = notify(storage, { eventId: "evt-a", startsAt });
+      enqueueDue(storage, payload);
+      storage.sql.exec(
+        "UPDATE inbox_events SET status = 'processing', attempts = 1, lease_until = ?",
+        NOON + 10 * MINUTE,
+      );
+
+      await reminderAndOutbox(storage, scheduler);
+      expect(outboxRows(storage)).toEqual([]);
+      expect(requeuedTotal(log)).toBe(0);
+
+      // 処理が通知を貯めないまま「失敗」で終わった。受信箱には二度と入らないので、貯め直す。
+      storage.sql.exec("UPDATE inbox_events SET status = 'failed', lease_until = NULL");
+      await reminderAndOutbox(storage, scheduler);
+      await reminderAndOutbox(storage, scheduler);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(outboxRows(storage).map((row) => row.status)).toEqual(["sent"]);
+    });
+    expect(requeuedTotal(log)).toBe(1);
   });
 });

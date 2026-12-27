@@ -356,6 +356,52 @@ describe("履歴を読む（viewHistory）", () => {
     });
   });
 
+  it("重複の組が上限を超えたら、truncated.duplicates が true。送れた数の多い組を残す", async () => {
+    await inAgent("history-duplicates-limit", (storage) => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const start = NOW + DAY;
+      // 組 a: 2 件とも送れた。組 b: 送れたのは 1 件。組 c: 3 件で、送れたのは 1 件。
+      const groups: [eventId: string, statuses: string[]][] = [
+        ["evt-b", ["sent", "failed"]],
+        ["evt-c", ["sent", "expired", "failed"]],
+        ["evt-a", ["sent", "sent"]],
+      ];
+      let hoursAgo = 9;
+      for (const [eventId, statuses] of groups) {
+        statuses.forEach((status, index) => {
+          notice(storage, {
+            eventId,
+            version: `v${index}`,
+            startsAt: start,
+            createdAt: NOW - hoursAgo * HOUR,
+            status,
+          });
+          hoursAgo -= 1;
+        });
+      }
+      const group = (eventId: string, count: number, sent: number) => ({
+        eventId,
+        eventStartsAt: start,
+        timing: "one_hour_before",
+        count,
+        sent,
+      });
+
+      const cut = viewHistory(storage.sql, NOW, 7, { limit: 2 });
+      expect(cut.truncated).toEqual({ notifications: true, approvals: false, duplicates: true });
+      expect(cut.duplicates).toEqual([group("evt-a", 2, 2), group("evt-c", 3, 1)]);
+
+      // ちょうど上限の件数なら、false。
+      const exact = viewHistory(storage.sql, NOW, 7, { limit: 3 });
+      expect(exact.truncated.duplicates).toBe(false);
+      expect(exact.duplicates).toEqual([
+        group("evt-a", 2, 2),
+        group("evt-c", 3, 1),
+        group("evt-b", 2, 1),
+      ]);
+    });
+  });
+
   it("予定名・案の本文・提案の ID・送信箱のキー・失敗の理由を返さず、書き込まず、ログに出さない", async () => {
     await inAgent("history-private", (storage) => {
       const log = vi.spyOn(console, "log").mockImplementation(() => {});

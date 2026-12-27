@@ -41,11 +41,21 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Check (typecheck / lint / format / test)
-        run: pnpm check
+      # 手元の `pnpm check` と同じ 4 つ。落ちたものが PR の画面で分かるように、step を分ける。
+      - name: Typecheck
+        run: pnpm typecheck
 
-      - name: Deploy dry-run (接続しない)
-        run: pnpm deploy:dry-run
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build (wrangler deploy --dry-run。接続しない)
+        run: pnpm build
 
       - name: Eval dry-run (偽の LLM)
         run: pnpm eval

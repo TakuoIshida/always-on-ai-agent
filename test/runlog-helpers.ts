@@ -18,3 +18,29 @@ export async function inAgent<T>(
 export function logLines(spy: { mock: { calls: unknown[][] } }): string[] {
   return spy.mock.calls.map((call) => String(call[0]));
 }
+
+/**
+ * Agent の表を、起こした直後の中身に戻す。本番と同じ名前の Agent（1 つ）を使うテストが、
+ * 前のテストの行を引き継がないように、テストごとに呼ぶ。SDK の表（巡回の予約）には触らない。
+ */
+export function resetAgentData(storage: DurableObjectStorage): void {
+  const sql = storage.sql;
+  for (const table of [
+    "inbox_events",
+    "outbox",
+    "patrol_runs",
+    "llm_calls",
+    "control_events",
+    "calendar_events",
+    "calendar_sync_state",
+    "prep_tasks",
+    "proposals",
+    "judgments",
+    "instruction_changes",
+  ]) {
+    sql.exec(`DELETE FROM ${table}`);
+  }
+  // マイグレーションが入れた 1 行は、最初の値に戻す。
+  sql.exec("UPDATE control_state SET paused = 0, changed_at = NULL WHERE id = 1");
+  sql.exec("UPDATE instructions SET body = '', updated_at = NULL WHERE id = 1");
+}
