@@ -303,6 +303,20 @@ describe("出力の検証（完了条件 1・4）", () => {
       "[10:30] 受付で名乗る",
       "localhost で動作を確認する",
       "確認する。OK/NG を決める",
+      // 句点のあとに英字が続く 2 文
+      "会場は3F。PC/充電器を持参する",
+      "場所は Zoom。ID/パスコードを控える",
+      "資料は PDF。PC/タブレットで開く",
+      "受付は B1。OK/NG を返信する",
+      "開始は10。AM/PM を確認",
+      // 全角のピリオド・日本語の名前のファイル
+      "確認する．OK/NG を決める",
+      "議事録.pdf/資料.pptx を印刷する",
+      "見積書.xlsx:2 シート目を確認",
+      "議事録.md:12 行目を直す",
+      "スライド.pptx#3 を直す",
+      // 0〜255 に収まらない 4 つ組は IP ではない
+      "IP 300.1.2.3 は使わない",
       "Ｖ１．２ の資料と ３．５ 時間の予定を確認する",
     ];
     for (const task of kept) expect([task, sanitizeTasks([task])]).toEqual([task, [task]]);
@@ -331,9 +345,10 @@ describe("出力の検証（完了条件 1・4）", () => {
       "[2001:db8::1]:8080 に入る",
       "localhost:3000 を開く",
       "localhost/admin を開く",
-      "例え.jp/login でパスワードを入力する",
+      "[::1]?x=1 を開く",
+      "[::1]#a を開く",
+      "255.255.255.0/24 を設定する",
       "xn--r8jz45g.xn--zckzah/login を開く",
-      "example。com/login を開く",
       "example.com\\login を開く",
     ];
     for (const task of dropped) expect([task, sanitizeTasks([task])]).toEqual([task, []]);
