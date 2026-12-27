@@ -16,12 +16,6 @@ export type PatrolContext = {
    * 受信箱は 1 回の処理ごとに context を写して渡すので、印は次の巡回に残らない。
    */
   llmUnavailable?: boolean;
-  /**
-   * この巡回で、LLM が判定を返した（直前の判定が成功している）。成功した処理が true にする。
-   * true のあとに 1 件だけ「どの提供元も使えない」になったら、その出来事の入力が原因とみなし、
-   * 回数に数える（src/judge/handler.ts）。数えたら false に戻す。
-   */
-  llmResponded?: boolean;
 };
 
 export type PatrolStep = {

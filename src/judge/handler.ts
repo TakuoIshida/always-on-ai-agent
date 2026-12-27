@@ -103,8 +103,8 @@ function readPayload(value: unknown): CalendarEventChangedPayload | null {
  * - どの提供元も使えない（枠切れ・障害。`isLlmUnavailable`）: `InboxDeferError` を投げ、回数に数えずに
  *   次の巡回へ回す。期限は予定の開始時刻。同じ巡回の残りの出来事では LLM を呼ばない。
  *   呼んで回した出来事は、回した列の後ろへ並べ直す（次の巡回は別の出来事から試す）。
- * - 同じ巡回の直前の判定が成功しているのに、この出来事だけ使えない: 入力が原因とみなし、
- *   `JudgeLlmError` を投げて回数に数える（3 回で `failed`）。印は立てず、次の出来事は LLM を呼ぶ。
+ *   ある出来事だけが毎回この失敗になっても、回数には数えない（障害と見分けられない）。
+ *   後ろへ回るので、ほかの出来事は塞がない。その出来事は開始時刻まで回り続ける。
  * - それ以外（形の崩れた応答など）: `JudgeLlmError` を投げ、受信箱のやり直しに任せる（3 回で `failed`）。
  *
  * ログ（`judge`）に出すのは、結果の種類・decision・timing・案の件数・提案の扱いだけ。
@@ -180,17 +180,6 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
     );
     recordLlmCalls(sql, result.attempts, Date.now());
     if (!result.ok) {
-      if (isLlmUnavailable(result) && context.llmResponded === true) {
-        // 直前の判定は成功している。この出来事だけ使えないので、入力が原因として回数に数える。
-        // 巡回の途中で枠が切れた場合もここに来る。続けて次の出来事も使えなければ、そこで印が立つ。
-        context.llmResponded = false;
-        logEvent("judge", {
-          result: "failed",
-          reason: "llm_unavailable_for_event",
-          failure: result.failure,
-        });
-        throw new JudgeLlmError(result.failure);
-      }
       if (isLlmUnavailable(result)) {
         context.llmUnavailable = true;
         logEvent("judge", {
@@ -204,7 +193,6 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
       logEvent("judge", { result: "failed", failure: result.failure });
       throw new JudgeLlmError(result.failure);
     }
-    context.llmResponded = true;
 
     // ここから終わりまで、await は無い。
     const judgment = result.value;

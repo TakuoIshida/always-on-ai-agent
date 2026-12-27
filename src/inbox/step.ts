@@ -42,7 +42,7 @@ export function createInboxStep(
   return {
     name: "inbox",
     async run(patrolContext) {
-      // 処理が書き込む印（llmUnavailable・llmResponded）を、この 1 回の中だけに留める。
+      // 処理が書き込む印（llmUnavailable）を、この 1 回の中だけに留める。
       const context = { ...patrolContext };
       const startedAt = Date.now();
       const sql = context.storage.sql;
