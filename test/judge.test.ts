@@ -30,7 +30,9 @@ import type { Judgment } from "../src/judge";
 import type { PatrolContext } from "../src/patrol/run";
 import { inAgent } from "./runlog-helpers";
 
+// 止めた時計を、どのテストのあとでも戻す（戻さないと、順序を入れ替えたときに次のテストが落ちる）。
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
