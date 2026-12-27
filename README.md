@@ -35,6 +35,8 @@ src/
 test/                   Workers の実行環境で動くテスト
 evals/                  LLM の評価用の例題と、例題を流す仕組み（`pnpm eval`）
 docs/free-tier.md       無料枠の数字と計算
+docs/llm.md             LLM の提供元・モデル・無料枠と、切り替えの決まり
+docs/google-calendar.md Google カレンダーの読み取り（OAuth の準備・巡回の動き・ログ）
 wrangler.jsonc          Worker と Durable Object の設定
 ```
 
@@ -405,7 +407,10 @@ curl -sS -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary '' https:/
   - LLM の入力は 2,000 トークン前後の見積もり。判定の決まり（system の変わらない部分）が約 1,350 文字、予定の JSON が約 150 文字あり、指示に使えるのは 500 文字ほど（1 文字 ≒ 1 トークンと見た概算。トークン数は未確認）。
   - 判定の側は、指示を 1 行ずつ「- 」付きの箇条書きにしてから 1,000 文字で切る。500 文字なら、いちばん増える形（1 文字の行が 250 行）でも 999 文字で、切られない。保存した指示が、黙って途中までしか使われることは無い。
 - **制御文字**: 改行とタブは通す（改行は LF にそろえ、前後の空白は取る）。ほかの制御文字・幅の無い文字・向きを変える文字・私用領域の文字は、拒む（400。前の指示のまま）。見た目と中身が違う指示を保存させない。ZWJ でつないだ絵文字も、この決まりで拒まれる。UTF-8 でない本文も 400。
-- 応答は `{ instructions, chars, maxChars, updatedAt }`（`PUT` は `ok`・`changed` も）。拒んだときは `{ error, maxChars }`。
+- 応答（`updatedAt` は最後に書き換えた時刻の ISO 8601。一度も書いていなければ `null`）:
+  - `GET`: `{ instructions, chars, maxChars, updatedAt }`。指示の本文（`instructions`）を返すのは `GET` だけ。
+  - `PUT`（通ったとき）: `{ ok: true, changed, chars, maxChars, updatedAt }`。**本文は返さない。** `changed` は、保存した指示が変わったか（同じ本文なら `false` で、`updatedAt` は前のまま）。`chars` は、保存した形（改行を LF にそろえ、前後の空白を取ったもの）の文字数。
+  - `PUT`（拒んだとき）: `{ error, maxChars }`。`error` は `too_long`（413）・`invalid_characters`（400）・`invalid_encoding`（400）。
 - 書き換えの記録（いつ・何文字か）を `instruction_changes` に残す（90 日）。同じ本文の `PUT` は何も書かない。ログ（`"event":"instructions"`）は結果と文字数だけで、本文は出さない。
 - 停止中も書き換えられる（外へ何もしない）。
 
