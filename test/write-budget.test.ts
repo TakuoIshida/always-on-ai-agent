@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GOOGLE_CALENDAR_API,
   GOOGLE_TOKEN_URL,
@@ -15,7 +15,7 @@ import { llmEstimate, runlogConfig } from "../src/runlog/config";
 import { neuronsPerCall } from "../src/runlog/llm";
 import { pruneRunlog, type StepRecord } from "../src/runlog/patrol";
 import { buildStatus } from "../src/runlog/status";
-import { inAgent } from "./runlog-helpers";
+import { inAgent, resetAgent } from "./runlog-helpers";
 
 // ISH-335。書き込みの行数（SQLite 版 Durable Objects の無料枠は 10 万行/日）を、実測と式で固定する。
 // - 実測: Agent の巡回を通しで動かし、step ごとの rowsWritten（索引の分を含む。課金に使う値）を数える。
@@ -25,13 +25,24 @@ import { inAgent } from "./runlog-helpers";
 const AGENT = "write-budget";
 const DEFER_AGENT = "write-budget-defer";
 const RESTORE_AGENT = "write-budget-restore";
+const AGENTS = [AGENT, DEFER_AGENT, RESTORE_AGENT];
 
 // 時計を止める前に、Agent を実時刻で起こしておく（test/approval-wired.test.ts と同じ理由）。
 // 止める日時は実時刻より先にする。過去にすると、予約のアラームが実時間ですぐ鳴り続ける。
 beforeAll(async () => {
-  await inAgent(AGENT, () => {});
-  await inAgent(DEFER_AGENT, () => {});
-  await inAgent(RESTORE_AGENT, () => {});
+  for (const agent of AGENTS) {
+    await inAgent(agent, () => {});
+  }
+});
+
+// テストごとに、表と予約を起こした直後に戻す（実時刻で呼ぶ）。前の段の状態は、各テストが自分で作る。
+// 単独でも、どの順でも通る。
+beforeEach(async () => {
+  Object.assign(active, { agent: AGENT, items: ITEMS, ai: fakeAi });
+  ntfyFails = false;
+  for (const agent of AGENTS) {
+    await inAgent(agent, resetAgent);
+  }
 });
 
 afterEach(() => {
@@ -517,14 +528,72 @@ function patrolMeasured(atMs: number): Promise<Measured> {
 const sum = (values: Record<string, number | undefined>): number =>
   Object.values(values).reduce<number>((total, value) => total + (value ?? 0), 0);
 
-// 状態を引き継ぐので、順に流す。
+// 前の段（予定の追加 → 承認 → 通知の時刻 → 予定の変更）は、各テストが下の関数で作る。
 describe("書き込みの行数の実測（Agent の巡回）", () => {
   const T0 = jst("2027-03-10T09:00:00");
-  const recordedTotals: number[] = [];
+
+  /** 1 段目。予定 20 件を追加し、判定する。 */
+  const addEvents = (): Promise<Measured> => patrolMeasured(T0);
+
+  /** 2 段目。承認 1 件を入れ、次の巡回で反映する。続けて、変化の無い巡回を 1 回。 */
+  async function approveOne() {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    setNow(T0 + 5 * MINUTE);
+    const respond = await inAgent(AGENT, (storage, instance) => {
+      const proposal = storage.sql
+        .exec<{ id: string; starts_at: number }>(
+          "SELECT id, starts_at FROM proposals ORDER BY starts_at LIMIT 1",
+        )
+        .one();
+      const count = countRows(storage);
+      const result = instance.approvalRespond(proposal.id, "approve", proposal.starts_at);
+      const written = count().written;
+      vi.mocked(storage.sql.exec).mockRestore();
+      return { result, written };
+    });
+    const second = await patrolMeasured(T0 + 15 * MINUTE);
+    const idle = await patrolMeasured(T0 + 30 * MINUTE);
+    return { respond, second, idle };
+  }
+
+  /** 3 段目。通知の時刻。ntfy が失敗する巡回と、直った巡回。 */
+  async function notifyDue() {
+    // ntfy が失敗する巡回: 3 件を送ろうとして、送信待ちに戻す。
+    ntfyFails = true;
+    const due = await patrolMeasured(jst("2027-03-10T14:30:00"));
+    ntfyFails = false;
+    // ntfy が直った巡回: 3 件を送る（1 日 3 件まで）。
+    const sent = await patrolMeasured(jst("2027-03-10T14:40:00"));
+    return { due, sent };
+  }
+
+  /** 4 段目。送信待ちの通知がある予定（最後の 1 件）の開始を、先へ動かす。 */
+  function changeLast(): Promise<Measured> {
+    const start = jst("2027-03-10T16:30:00");
+    active.items = ITEMS.map((item, index) =>
+      index === EVENTS - 1
+        ? {
+            ...item,
+            updated: "2027-03-10T05:45:00.000Z",
+            start: { dateTime: new Date(start).toISOString() },
+            end: { dateTime: new Date(start + 30 * MINUTE).toISOString() },
+          }
+        : item,
+    );
+    return patrolMeasured(jst("2027-03-10T14:50:00"));
+  }
+
+  /** 4 段を通しで流す。巡回は 6 回。 */
+  async function allStages() {
+    const first = await addEvents();
+    const { second, idle } = await approveOne();
+    const { due, sent } = await notifyDue();
+    const changed = await changeLast();
+    return [first, second, idle, due, sent, changed];
+  }
 
   it("予定 20 件の追加と判定: カレンダー 1 + 20 × 5 行、受信箱 20 × 15 行、巡回の記録 4 行", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const first = await patrolMeasured(T0);
+    const first = await addEvents();
 
     expect(first.steps.calendar).toBe(ROWS.calendarState + EVENTS * ROWS.calendarChange);
     // 1 件 15 行 = 取る・結果 4 + 判定（取り消し 2 と数える分を含む）11。
@@ -549,66 +618,37 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
     expect(first.steps.calendar! + first.steps.inbox!).toBeLessThanOrEqual(
       3 * (first.recorded.calendar! + first.recorded.inbox!),
     );
-    recordedTotals.push(sum(first.recorded));
   });
 
   it("承認 1 件: 返答を入れる 4 行。次の巡回の反映は、取る・結果 4 + 4 行。変化の無い巡回は 5 行", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    setNow(T0 + 5 * MINUTE);
-    const respond = await inAgent(AGENT, (storage, instance) => {
-      const proposal = storage.sql
-        .exec<{ id: string; starts_at: number }>(
-          "SELECT id, starts_at FROM proposals ORDER BY starts_at LIMIT 1",
-        )
-        .one();
-      const count = countRows(storage);
-      const result = instance.approvalRespond(proposal.id, "approve", proposal.starts_at);
-      const written = count().written;
-      vi.mocked(storage.sql.exec).mockRestore();
-      return { result, written };
-    });
+    await addEvents();
+    const { respond, second, idle } = await approveOne();
     expect(respond).toEqual({ result: "accepted", written: ROWS.approvalEnqueue });
 
-    const second = await patrolMeasured(T0 + 15 * MINUTE);
     expect(second.steps.calendar).toBe(ROWS.calendarState);
     expect(second.steps.inbox).toBe(ROWS.inboxClaimFinish + ROWS.approvalApply);
-    recordedTotals.push(sum(second.recorded));
 
     // 変化の無い巡回: カレンダーの状態 1 + 巡回の記録 4。
-    const idle = await patrolMeasured(T0 + 30 * MINUTE);
     expect(idle.steps).toEqual({ calendar: 1, inbox: 0, reminder: 0, outbox: 0, memory: 0 });
     expect(idle.total.written).toBe(ROWS.calendarState + ROWS.runlog);
     // 読み取りは増えない（実測 125 行。行数の記録に使う total_changes() は行を読まない）。
     expect(idle.total.read).toBeLessThanOrEqual(130);
-    recordedTotals.push(sum(idle.recorded));
   });
 
   it("通知の時刻: 1 件につき、出来事 8 + 貯める 6 行。送信は 1 回 4 行（失敗して送り直すときも同じ）", async () => {
-    // ntfy が失敗する巡回: 3 件を送ろうとして、送信待ちに戻す。
-    ntfyFails = true;
-    const due = await patrolMeasured(jst("2027-03-10T14:30:00"));
-    ntfyFails = false;
+    await addEvents();
+    const { due, sent } = await notifyDue();
     expect(due.steps.reminder).toBe(EVENTS * (ROWS.reminderDue + ROWS.outboxQueue));
     expect(due.steps.outbox).toBe(DAILY_LIMIT * ROWS.outboxAttempt);
-    recordedTotals.push(sum(due.recorded));
 
-    // ntfy が直った巡回: 3 件を送る（1 日 3 件まで）。
-    const sent = await patrolMeasured(jst("2027-03-10T14:40:00"));
     expect(sent.steps.reminder).toBe(0);
     expect(sent.steps.outbox).toBe(DAILY_LIMIT * ROWS.outboxAttempt);
-    recordedTotals.push(sum(sent.recorded));
   });
 
   it("予定の変更: 前の版の提案の無効化 1 行、送信待ちの通知の取り下げ 2 行", async () => {
-    // 送信待ちの通知がある予定（最後の 1 件）の開始を、先へ動かす。
-    const start = jst("2027-03-10T16:30:00");
-    ITEMS[EVENTS - 1] = {
-      ...ITEMS[EVENTS - 1],
-      updated: "2027-03-10T05:45:00.000Z",
-      start: { dateTime: new Date(start).toISOString() },
-      end: { dateTime: new Date(start + 30 * MINUTE).toISOString() },
-    };
-    const changed = await patrolMeasured(jst("2027-03-10T14:50:00"));
+    await addEvents();
+    await notifyDue();
+    const changed = await changeLast();
 
     expect(changed.steps.calendar).toBe(ROWS.calendarState + ROWS.calendarChange);
     expect(changed.steps.inbox).toBe(
@@ -616,10 +656,10 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
     );
     // 取り下げ 2 行 + 新しい版の予約 1 行（SQL の分）。
     expect(changed.steps.reminder).toBe(ROWS.outboxWithdraw + 1);
-    recordedTotals.push(sum(changed.recorded));
   });
 
   it("GET /admin/status の patrols.writes に、直近 24 時間の巡回が変えた行数が出る", async () => {
+    const recordedTotals = (await allStages()).map((measured) => sum(measured.recorded));
     const now = jst("2027-03-10T14:51:00");
     setNow(now);
     const status = await inAgent(AGENT, (storage) => buildStatus(storage.sql, now));
@@ -637,7 +677,7 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
   });
 
   it("削除: 1 回に消すのは 6 表の合計で 60 行まで。予定名・案を持つ表から使う。実測は 1 件 1 行", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
+    await allStages();
     // 90 日を過ぎ、どの予定も始まっている。受信箱 42 行・準備タスク 1 行・提案 21 行・送信箱 20 行・判定 20 行。
     const later = jst("2027-03-10T16:30:00") + 200 * DAY;
     await inAgent(AGENT, (storage) => {
@@ -676,6 +716,7 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
   });
 
   it("巡回と LLM の記録の削除も、表ごとの上限まで。残りは次の巡回で消す", async () => {
+    await allStages();
     await inAgent(AGENT, (storage) => {
       const sql = storage.sql;
       const rows = (table: string) =>
@@ -713,7 +754,7 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
   });
 });
 
-// LLM が使えない日と、予定が消える・終わる巡回。別の Agent で、順に流す。
+// LLM が使えない日と、予定が消える・終わる巡回。別の Agent で流す。
 describe("書き込みの行数の実測（枠切れで回す・控えを消す）", () => {
   const T0 = jst("2027-03-10T09:00:00");
   /** 偽の Workers AI。いつも失敗する（OpenRouter は設定が無い）。 */
@@ -726,14 +767,18 @@ describe("書き込みの行数の実測（枠切れで回す・控えを消す�
 
   const patrol = (atMs: number, listed: Item[]): Promise<Measured> => {
     Object.assign(active, { agent: DEFER_AGENT, items: listed, ai: failingAi });
-    return patrolMeasured(atMs).finally(() => {
-      Object.assign(active, { agent: AGENT, items: ITEMS, ai: fakeAi });
-    });
+    return patrolMeasured(atMs);
   };
 
-  it("枠切れで回す 1 件は、受信箱の 1 件（11 行）より少ない", async () => {
+  /** 前の段。枠切れの巡回を 2 回。20 件とも、判定されずに受信箱に残る。 */
+  async function deferTwice() {
     const first = await patrol(T0, items);
     const second = await patrol(T0 + 15 * MINUTE, items);
+    return { first, second };
+  }
+
+  it("枠切れで回す 1 件は、受信箱の 1 件（11 行）より少ない", async () => {
+    const { first, second } = await deferTwice();
     // 20 件のうち 1 件だけ LLM を試し（記録を書く）、残りは呼ばずに回す。初回は 106 行、2 回目からは 87 行。
     expect([first.steps.inbox, second.steps.inbox]).toEqual([106, 87]);
     // 式は、受信箱の 20 件を 1 件 11 行、LLM の試しを 6 行と数える。回す巡回は、それより少ない。
@@ -744,6 +789,7 @@ describe("書き込みの行数の実測（枠切れで回す・控えを消す�
   });
 
   it("消えた予定 1 件: 変化 5 行 + 世代 1 行。終わった予定の控え: 1 件 1 行", async () => {
+    await deferTwice();
     const removed = await patrol(T0 + 30 * MINUTE, items.slice(1));
     expect(removed.steps.calendar).toBe(
       ROWS.calendarState + ROWS.calendarChange + ROWS.calendarGeneration,
@@ -754,7 +800,7 @@ describe("書き込みの行数の実測（枠切れで回す・控えを消す�
   });
 });
 
-// ISH-333 が足した書き込み: 同じ版の「追加」の据え置きと、取り下げた通知を戻す UPDATE。別の Agent で、順に流す。
+// ISH-333 が足した書き込み: 同じ版の「追加」の据え置きと、取り下げた通知を戻す UPDATE。別の Agent で流す。
 describe("書き込みの行数の実測（据え置き・取り下げた通知を戻す）", () => {
   const COUNT = 3;
   const items: Item[] = ITEMS.slice(0, COUNT).map((item, index) => ({
@@ -764,24 +810,25 @@ describe("書き込みの行数の実測（据え置き・取り下げた通知�
 
   const patrol = (atMs: number, listed: Item[]): Promise<Measured> => {
     Object.assign(active, { agent: RESTORE_AGENT, items: listed, ai: fakeAi });
-    return patrolMeasured(atMs).finally(() => {
-      Object.assign(active, { agent: AGENT, items: ITEMS, ai: fakeAi });
-      ntfyFails = false;
-    });
+    return patrolMeasured(atMs);
   };
 
-  it("消えて同じ版のまま戻った予定: 取り下げた通知を戻す", async () => {
+  /** 前の段。3 件を通知の時刻まで進め、1 件が消えて、同じ版のまま戻る。ntfy は失敗し続ける。 */
+  async function removeAndBack() {
     await patrol(jst("2027-03-10T09:00:00"), items);
     // 通知の時刻。ntfy が失敗し、3 件とも送信待ちに残る。
     ntfyFails = true;
     await patrol(jst("2027-03-10T14:30:00"), items);
     // 1 件が消える: 通知を取り下げる。
-    ntfyFails = true;
     const removed = await patrol(jst("2027-03-10T14:35:00"), items.slice(1));
-    expect(removed.steps).toMatchObject({ calendar: 7, inbox: 6, reminder: 2 });
     // 同じ版のまま戻る: 判定し直し、取り下げた通知を戻す。
-    ntfyFails = true;
     const back = await patrol(jst("2027-03-10T14:40:00"), items);
+    return { removed, back };
+  }
+
+  it("消えて同じ版のまま戻った予定: 取り下げた通知を戻す", async () => {
+    const { removed, back } = await removeAndBack();
+    expect(removed.steps).toMatchObject({ calendar: 7, inbox: 6, reminder: 2 });
     expect(back.steps.calendar).toBe(ROWS.calendarState + ROWS.calendarChange);
     // 判定し直す（LLM を呼ぶ）。新しく判定する 1 件（15 行）より少ない。
     expect(back.steps.inbox).toBe(11);
@@ -801,11 +848,11 @@ describe("書き込みの行数の実測（据え置き・取り下げた通知�
   });
 
   it("控えを失って入り直した「追加」: 判定を据え置く", async () => {
+    await removeAndBack();
     await inAgent(RESTORE_AGENT, (storage) => {
       storage.sql.exec("DELETE FROM calendar_events");
       storage.sql.exec("UPDATE calendar_sync_state SET generation = generation + 1");
     });
-    ntfyFails = true;
     const again = await patrol(jst("2027-03-10T14:45:00"), items);
     expect(again.steps.calendar).toBe(ROWS.calendarState + COUNT * ROWS.calendarChange);
     // 据え置く 1 件は 4 行（取る・結果・据え置きの書き込み）。LLM は呼ばない。受信箱の 1 件（11 行）の内。
