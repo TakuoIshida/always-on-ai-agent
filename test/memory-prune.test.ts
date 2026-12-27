@@ -1,6 +1,10 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createProposal, getProposal, invalidateProposalsForEvent } from "../src/approval/proposals";
+import {
+  createProposal,
+  getProposal,
+  invalidateProposalsForEvent,
+} from "../src/approval/proposals";
 import { APPROVAL_RESPONDED, acceptResponse, applyResponse } from "../src/approval/respond";
 import { applyCalendarSync, type SyncInput } from "../src/calendar/sync";
 import { CALENDAR_EVENT_CHANGED, type CalendarEvent } from "../src/calendar/types";
@@ -507,42 +511,42 @@ describe("1 回に消す件数の上限", () => {
   });
 });
 
-describe("消したあとも、同じ予定に通知を繰り返さない", () => {
-  const TZ = "Asia/Tokyo";
-  /** 長く続く予定。90 日より前に始まり、まだ終わっていない（カレンダーの取得に出続ける）。 */
-  const longEvent = (startsAt: number): CalendarEvent => ({
-    eventId: "evt-long",
-    title: "架空の長期出張",
-    start: offsetIso(startsAt),
-    end: offsetIso(startsAt + 200 * DAY),
-    allDay: false,
-    updated: V1,
+const TZ = "Asia/Tokyo";
+/** 長く続く予定。90 日より前に始まり、まだ終わっていない（カレンダーの取得に出続ける）。 */
+const longEvent = (startsAt: number): CalendarEvent => ({
+  eventId: "evt-long",
+  title: "架空の長期出張",
+  start: offsetIso(startsAt),
+  end: offsetIso(startsAt + 200 * DAY),
+  allDay: false,
+  updated: V1,
+});
+const syncInput = (events: CalendarEvent[], nowMs: number): SyncInput => ({
+  calendarId: "primary",
+  events: new Map(events.map((event) => [event.eventId, event])),
+  unreadableIds: new Set(),
+  complete: true,
+  timeZone: TZ,
+  timeMin: new Date(nowMs),
+  timeMax: new Date(nowMs + 7 * DAY),
+  startedAt: new Date(nowMs),
+});
+/** 判定の処理。LLM を呼んだら失敗させる。 */
+const judgeStep = () => {
+  const generate = vi.fn(async () => {
+    throw new Error("LLM を呼んだ");
   });
-  const syncInput = (events: CalendarEvent[], nowMs: number): SyncInput => ({
-    calendarId: "primary",
-    events: new Map(events.map((event) => [event.eventId, event])),
-    unreadableIds: new Set(),
-    complete: true,
-    timeZone: TZ,
-    timeMin: new Date(nowMs),
-    timeMax: new Date(nowMs + 7 * DAY),
-    startedAt: new Date(nowMs),
+  const step = createInboxStep({
+    [CALENDAR_EVENT_CHANGED]: createCalendarJudgeHandler({
+      generate: () => generate as never,
+      createProposal,
+      invalidateProposals: invalidateProposalsForEvent,
+    }),
   });
-  /** 判定の処理。LLM を呼んだら失敗させる。 */
-  const judgeStep = () => {
-    const generate = vi.fn(async () => {
-      throw new Error("LLM を呼んだ");
-    });
-    const step = createInboxStep({
-      [CALENDAR_EVENT_CHANGED]: createCalendarJudgeHandler({
-        generate: () => generate as never,
-        createProposal,
-        invalidateProposals: invalidateProposalsForEvent,
-      }),
-    });
-    return { step, generate };
-  };
+  return { step, generate };
+};
 
+describe("消したあとも、同じ予定に通知を繰り返さない", () => {
   it("カレンダー: 控えがあれば、消した出来事は入り直さない。控えを失って入り直しても、始まった予定は判定も通知もしない", async () => {
     const T0 = NOON - RETENTION - 2 * DAY;
     await start("prune-repeat-calendar", T0);

@@ -16,8 +16,6 @@ import { REMINDER_DUE, readReminderPayload } from "../reminder/types";
  * - 承認の返答は、提案の状態（返答済み・無し）で 2 回目を拒む。受信箱の行に頼らない。
  */
 
-type SqlValue = string | number;
-
 function field(payload: unknown, name: string): unknown {
   return typeof payload === "object" && payload !== null
     ? (payload as Record<string, unknown>)[name]
@@ -67,7 +65,7 @@ function inboxEventStart(sql: SqlStorage, type: string, rawPayload: string): num
  *   もう無い承認の返答）を消す。始まっていない予定の行は残す。
  * - 残した行も `limit` に数える。先読みは最長 31 日なので、90 日を過ぎて始まっていない行は
  *   ふつう無い。あっても、予定が始まれば消える。
- * `beforeIso` は ISO 8601 の UTC（created_at と同じ形）。
+ * created_at は ISO 8601 の UTC の文字列なので、境目（`beforeMs`）も同じ形にして比べる。
  */
 export function pruneInboxEvents(
   sql: SqlStorage,
@@ -110,7 +108,6 @@ export function prunePrepTasks(
   beforeMs: number,
   limit: number,
 ): number {
-  const bindings: SqlValue[] = [beforeMs, nowMs, limit];
   return sql
     .exec(
       `DELETE FROM prep_tasks WHERE id IN (
@@ -120,7 +117,9 @@ export function prunePrepTasks(
              SELECT 1 FROM proposals AS p WHERE p.id = t.proposal_id AND p.starts_at > ?)
          ORDER BY t.registered_at LIMIT ?)
        RETURNING id`,
-      ...bindings,
+      beforeMs,
+      nowMs,
+      limit,
     )
     .toArray().length;
 }
