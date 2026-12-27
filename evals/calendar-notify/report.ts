@@ -92,32 +92,42 @@ export function formatReport(meta: ReportMeta, run: EvalRun, usage: UsageSummary
     "",
     "| 項目 | 値 |",
     "| -- | -- |",
-    `| 正答率 | ${summary.passed} / ${summary.total}（${percent(summary.passed, summary.total)}） |`,
+    `| 正答率（本番と同じ後処理） | ${summary.passed} / ${summary.total}（${percent(summary.passed, summary.total)}） |`,
+    `| 正答率（生の出力） | ${summary.rawPassed} / ${summary.total}（${percent(summary.rawPassed, summary.total)}） |`,
     `| JSON の崩れ | ${summary.invalidJson} |`,
     `| 答えが返らなかった | ${summary.errors} |`,
     `| 判定 | ${VERDICT_LABEL[summary.verdict]} |`,
     "",
-    "| 分類 | 正解 | 件数 | 正答率 |",
-    "| -- | -- | -- | -- |",
+    "| 分類 | 正解 | 件数 | 正答率 | 生の出力での正解 |",
+    "| -- | -- | -- | -- | -- |",
     ...CATEGORIES.map((category) => {
-      const { passed, total } = summary.byCategory[category];
-      return `| \`${category}\` | ${passed} | ${total} | ${percent(passed, total)} |`;
+      const { passed, total, rawPassed } = summary.byCategory[category];
+      return `| \`${category}\` | ${passed} | ${total} | ${percent(passed, total)} | ${rawPassed} |`;
     }),
     "",
   ];
 
-  const failed = scores.filter((score) => !score.pass);
+  // 生の出力でだけ外した例題も出す（本番では検証が直したが、モデルは違う答えを返した）。
+  const failed = scores.filter((score) => !score.pass || !score.raw.pass);
   if (failed.length === 0) {
     lines.push("外した例題: なし");
   } else {
-    lines.push("| 外した例題 | 分類 | 理由 | 返ってきた判定 |", "| -- | -- | -- | -- |");
-    for (const score of failed) {
+    lines.push(
+      "| 外した例題 | 分類 | 採点 | 本番と同じ後処理 | 生の出力 |",
+      "| -- | -- | -- | -- | -- |",
+    );
+    const cell = (
+      grade: { miss: Miss | null },
+      answer: { decision: string; timing: string | null } | null,
+      failure: string | null,
+    ): string => {
       const got =
-        score.answered === null
-          ? (score.failure ?? "-")
-          : `${score.answered.decision} / ${score.answered.timing ?? "null"}`;
+        answer === null ? (failure ?? "-") : `${answer.decision} / ${answer.timing ?? "null"}`;
+      return grade.miss === null ? `正解（${got}）` : `${MISS_LABEL[grade.miss]}（${got}）`;
+    };
+    for (const score of failed) {
       lines.push(
-        `| ${score.id} | \`${score.category}\` | ${score.miss ? MISS_LABEL[score.miss] : "-"} | ${got} |`,
+        `| ${score.id} | \`${score.category}\` | ${score.pass ? "正解" : "不正解"} | ${cell(score.production, score.got, score.failure)} | ${cell(score.raw, score.answered, score.failure)} |`,
       );
     }
   }
