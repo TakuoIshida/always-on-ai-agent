@@ -120,6 +120,33 @@ export type JudgmentTarget = {
 };
 
 /**
+ * 同じ版の有効な判定を、そのまま残す（据え置く）。残したら true。
+ * 版（`updated`）・開始・終了・終日かどうかが、どれも同じ有効な判定があるときだけ。
+ * 控えを失って入り直した「追加」を、判定し直さないために使う（timing を変えない）。
+ * 書くのは `inbox_event_id` だけ。この出来事より古い出来事（やり直しで順番が前後した「削除」など）が、
+ * あとから判定を取り消さないようにする。確かめと書き込みは 1 つの UPDATE。
+ */
+export function keepJudgment(sql: SqlStorage, target: JudgmentTarget): boolean {
+  return (
+    sql
+      .exec(
+        `UPDATE judgments SET inbox_event_id = ?
+         WHERE event_id = ? AND status = 'active' AND event_version = ?
+           AND starts_at = ? AND ends_at = ? AND all_day = ? AND inbox_event_id < ?
+         RETURNING event_id`,
+        target.inboxEventId,
+        target.eventId,
+        target.eventVersion,
+        target.startsAt,
+        target.endsAt,
+        target.allDay ? 1 : 0,
+        target.inboxEventId,
+      )
+      .toArray().length === 1
+  );
+}
+
+/**
  * 予定の判定を取り消しにする（行が無ければ、取り消しの行を作る）。
  * より新しい出来事がすでに書いていたら、何も変えずに false を返す。
  * 取り消しの行を残すのは、やり直しで順番が前後した古い出来事が、あとから判定を作らないため。

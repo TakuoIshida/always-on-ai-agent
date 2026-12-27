@@ -1471,8 +1471,8 @@ describe("レビューで見つかった場合", () => {
 
 // ISH-330: 控えが丸ごと失われたとき（表の行が消えた・CALENDAR_ID を同じカレンダーの別の書き方に変えた）。
 // 受信箱の重複の抑止で止まるのは、最初の「追加」と同じキーになる予定だけ。
-// 止まらない分は判定し直しになり、通知は送信箱のキー（予定・版・timing）で止める
-// （test/memory.test.ts の「判定し直し」）。
+// 止まらない分は「追加」がもう 1 件入る。判定の処理が、同じ版の有効な判定を据え置く
+// （ISH-333。test/judge.test.ts の「同じ版の「追加」は判定し直さない」）。
 const hoursLater = (hours: number) => new Date(NOW.getTime() + hours * HOUR);
 const loseSnapshot = (storage: DurableObjectStorage) => {
   storage.sql.exec("DELETE FROM calendar_events");
@@ -1531,6 +1531,38 @@ describe("控えが丸ごと失われたとき", () => {
       // 次の巡回からは、控えがあるので増えない。
       expect(applyCalendarSync(storage, input(current, hoursLater(5)))).toMatchObject({
         added: 0,
+        duplicates: 0,
+      });
+    });
+  });
+
+  it("CALENDAR_ID を同じカレンダーの別の書き方に変えると、控えを失ったときと同じ「追加」が入る。「削除」は入らない", async () => {
+    await withCalendar("lost-other-calendar-id", (storage) => {
+      const v2 = "2027-01-18T00:10:00.000Z";
+      const changed = { ...event("evt-a", v2), title: "架空の変更後" };
+      applyCalendarSync(storage, input([event("evt-a"), event("evt-b")]));
+      applyCalendarSync(storage, input([changed, event("evt-b")], hoursLater(1)));
+      const before = inbox(storage).length;
+
+      // 控えと世代は、カレンダーの ID ごとに持つ。別の書き方（架空のアドレス）は、空の控えから始まる。
+      const other = {
+        ...input([changed, event("evt-b")], hoursLater(2)),
+        calendarId: "kakuu@example.com",
+      };
+      const result = applyCalendarSync(storage, other);
+
+      // 世代 0 の「追加」で入っていた evt-b は受信箱が止め、「変更」で入った版の evt-a は入り直す。
+      // 入り直した「追加」は、判定の処理が据え置く（test/judge.test.ts の「同じ版の「追加」」）。
+      expect(result).toMatchObject({ added: 1, updated: 0, deleted: 0, duplicates: 1 });
+      expect(
+        inbox(storage)
+          .map((row) => row.dedupeKey)
+          .slice(before),
+      ).toEqual([`evt-a:${v2}:added:g0`]);
+      // 前の書き方の控えは残るが、読まないので「削除」にならない。
+      expect(applyCalendarSync(storage, { ...other, startedAt: hoursLater(3) })).toMatchObject({
+        added: 0,
+        deleted: 0,
         duplicates: 0,
       });
     });
