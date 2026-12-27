@@ -86,18 +86,22 @@ export function createInboxStep(
         inFlight.add(event.id);
         let errorName: string | null = null;
         let deferUntilMs: number | null = null;
+        let deferTried = false;
         try {
           await handler(event, context);
         } catch (error) {
           errorName = safeErrorName(error);
-          if (error instanceof InboxDeferError) deferUntilMs = error.untilMs;
+          if (error instanceof InboxDeferError) {
+            deferUntilMs = error.untilMs;
+            deferTried = error.tried;
+          }
         } finally {
           inFlight.delete(event.id);
         }
 
         if (errorName !== null && deferUntilMs !== null) {
           // 回数に数えずに次の巡回へ回す。期限を過ぎていたら「失敗」。
-          const deferred = deferEvent(sql, event, Date.now(), deferUntilMs, errorName);
+          const deferred = deferEvent(sql, event, Date.now(), deferUntilMs, errorName, deferTried);
           if (deferred === "deferred") counts.deferred += 1;
           else if (deferred === "expired") counts.failed += 1;
           else counts.skipped += 1;
