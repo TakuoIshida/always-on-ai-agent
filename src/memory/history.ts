@@ -72,7 +72,8 @@ export type PruneCounts = {
  * - 消すのは、記録してから 90 日を**過ぎた**行（ちょうど 90 日の行は残す）。古い順に、表ごとに
  *   `limit` 件まで、6 つの表を合わせて `total` 件まで。残りは次の巡回で消す。
  *   合計の上限は、書き込み枠（10 万行/日）に収めるため（src/memory/config.ts の pruneTotalPerRun）。
- *   前の表から順に使い、使い切ったら、後ろの表は読まずに次の巡回へ回す。
+ *   受信箱 → 準備タスク → 提案 → 送信箱 → 判定 → 指示の書き換えの記録の順に使い、使い切ったら、
+ *   後ろの表は読まずに次の巡回へ回す。予定名・案を持つ表（受信箱・準備タスク・提案）を先にする。
  * - 通知と提案は、予定がすでに始まっている行だけを消す。始まっていない予定の行は、重複の抑止と
  *   承認に使うので、古くても残す（先読みは最長 31 日なので、ふつうは起きない）。
  *   始まった予定は、通知も承認もされない。消しても動きは変わらない。
@@ -104,22 +105,6 @@ export function pruneHistory(
   };
   const inboxEvents = take((tableLimit) => pruneInboxEvents(sql, nowMs, before, tableLimit));
   const prepTasks = take((tableLimit) => prunePrepTasks(sql, nowMs, before, tableLimit));
-  const judgments = take((tableLimit) => pruneJudgments(sql, nowMs, before, tableLimit));
-  const notifications = take(
-    (tableLimit) =>
-      sql
-        .exec(
-          `DELETE FROM outbox WHERE id IN (
-             SELECT id FROM outbox INDEXED BY outbox_created
-             WHERE created_at < ? AND event_starts_at <= ?
-             ORDER BY created_at LIMIT ?)
-           RETURNING id`,
-          before,
-          nowMs,
-          tableLimit,
-        )
-        .toArray().length,
-  );
   const approvals = take(
     (tableLimit) =>
       sql
@@ -135,6 +120,23 @@ export function pruneHistory(
         )
         .toArray().length,
   );
+  const notifications = take(
+    (tableLimit) =>
+      sql
+        .exec(
+          `DELETE FROM outbox WHERE id IN (
+             SELECT id FROM outbox INDEXED BY outbox_created
+             WHERE created_at < ? AND event_starts_at <= ?
+             ORDER BY created_at LIMIT ?)
+           RETURNING id`,
+          before,
+          nowMs,
+          tableLimit,
+        )
+        .toArray().length,
+  );
+  // 判定は予定名も案も持たない。個人の情報を持つ表（上の 4 つ）のあとに、残りで消す。
+  const judgments = take((tableLimit) => pruneJudgments(sql, nowMs, before, tableLimit));
   const instructionChanges = take(
     (tableLimit) =>
       sql

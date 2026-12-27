@@ -7,6 +7,7 @@ import {
 } from "../src/calendar/google";
 import { inboxConfig } from "../src/inbox/config";
 import { memoryConfig, pruneHistory } from "../src/memory";
+import { DAILY_LIMIT } from "../src/outbox/outbox";
 import { PATROL_INTERVAL_SECONDS } from "../src/patrol/run";
 import { patrolSteps } from "../src/patrol/steps";
 import { llmEstimate, runlogConfig } from "../src/runlog/config";
@@ -69,8 +70,14 @@ const ROWS = {
   reminderDue: 8,
   /** 実測。通知を送信箱に貯める。 */
   outboxQueue: 6,
-  /** 実測。送信（送信中にする 2 + 送れた 2）。期限切れ・取り下げはこれより少ない。 */
-  outboxSettle: 4,
+  /** 実測。送信 1 回（送信中にする 2 + 結果 2）。送れたときも、失敗して送り直しに戻すときも同じ。 */
+  outboxAttempt: 4,
+  /** 実測。送信待ちの通知の取り下げ（予定が変わった・消えた）。期限切れも同じ形の 1 文。 */
+  outboxWithdraw: 2,
+  /** 概算（README の「無料枠（概算）」の +1 行。ここでは測っていない）。残した通知のボタンの付け替え。 */
+  outboxRelink: 1,
+  /** 実測。予定が変わった・消えたときの、前の版の提案の無効化。 */
+  proposalInvalidate: 1,
   /** 実測。承認の返答を受信箱に入れる。 */
   approvalEnqueue: 4,
   /** 実測。承認の反映: 提案の状態 + 準備タスクの登録（取る・結果の 4 行は受信箱の件数に入れてある）。 */
@@ -127,31 +134,63 @@ function historyPruneRowsStructural(): number {
   return rows;
 }
 
+/** 履歴の 6 表と記録の 3 表を、上限まで消したときの行数（巡回 1 回）。 */
+function pruneRowsPerRun(deleteRows: "measured" | "structural" | "pessimistic"): number {
+  const { patrolRuns, llmCalls, controlEvents } = runlogConfig.pruneLimits;
+  const runlogDeletes = patrolRuns + llmCalls + controlEvents;
+  if (deleteRows === "measured") return memoryConfig.pruneTotalPerRun + runlogDeletes;
+  if (deleteRows === "pessimistic") {
+    return (memoryConfig.pruneTotalPerRun + runlogDeletes) * DELETE_ROWS_PESSIMISTIC;
+  }
+  return (
+    historyPruneRowsStructural() +
+    patrolRuns * DELETE_ROWS_BY_TABLE.patrol_runs +
+    llmCalls * DELETE_ROWS_BY_TABLE.llm_calls +
+    controlEvents * DELETE_ROWS_BY_TABLE.control_events
+  );
+}
+
 /**
- * 全部の step が同時に上限に張り付いた 1 日の、書き込みの行数。
+ * 巡回ごとに書く分（巡回 1 回）。送信箱は、巡回 1 回に 3 件まで送ろうとする
+ * （失敗した送信は、1 日の 3 件に数えない。ntfy が失敗し続けると、毎回 3 件を送り直す）。
+ */
+function fixedRowsPerRun(): number {
+  return ROWS.runlog + ROWS.sdkPatrol + ROWS.calendarState + DAILY_LIMIT * ROWS.outboxAttempt;
+}
+
+/** 受信箱の 1 件: 予定の変化として入り、取って、判定の取り消しを書き、結果を書く。 */
+const ROWS_PER_INBOX_EVENT = ROWS.calendarChange + ROWS.inboxClaimFinish + ROWS.judgmentCancel;
+
+/**
+ * 余分に走った巡回 1 本（並行する巡回）が、上限に張り付いたときの行数（削除は多めに 1 行 = 6 行）。
+ * LLM で判定した予定の分は、巡回の数でなく 1 日の件数で決まるので、入れない。
+ */
+function extraRunRows(): number {
+  return (
+    fixedRowsPerRun() +
+    inboxConfig.maxEventsPerRun * ROWS_PER_INBOX_EVENT +
+    pruneRowsPerRun("pessimistic")
+  );
+}
+
+/**
+ * 全部の step が同時に上限に張り付いた 1 日の、書き込みの行数。巡回は 96 回（並行する巡回は入れない）。
  * `deleteRows`: 削除 1 行の数え方。"measured" = 1 行（手元の実測）、"structural" = 表の行 + 索引の数、
  * "pessimistic" = 一律 6 行。
  */
 function worstRowsPerDay(deleteRows: "measured" | "structural" | "pessimistic") {
   const slots = inboxConfig.maxEventsPerRun * RUNS_PER_DAY;
   const judged = llmCallsPerDay();
-  const { patrolRuns, llmCalls, controlEvents } = runlogConfig.pruneLimits;
-  const runlogDeletes = patrolRuns + llmCalls + controlEvents;
-  const pruneRowsPerRun =
-    deleteRows === "measured"
-      ? memoryConfig.pruneTotalPerRun + runlogDeletes
-      : deleteRows === "pessimistic"
-        ? (memoryConfig.pruneTotalPerRun + runlogDeletes) * DELETE_ROWS_PESSIMISTIC
-        : historyPruneRowsStructural() +
-          patrolRuns * DELETE_ROWS_BY_TABLE.patrol_runs +
-          llmCalls * DELETE_ROWS_BY_TABLE.llm_calls +
-          controlEvents * DELETE_ROWS_BY_TABLE.control_events;
   const parts = {
-    /** 巡回ごとに必ず書く分。 */
-    fixed: RUNS_PER_DAY * (ROWS.runlog + ROWS.sdkPatrol + ROWS.calendarState),
+    /** 巡回ごとに書く分。 */
+    fixed: RUNS_PER_DAY * fixedRowsPerRun(),
     /** 受信箱が毎回 20 件を処理する。どの出来事も、予定の変化として入り、判定の取り消しを書く。 */
-    inbox: slots * (ROWS.calendarChange + ROWS.inboxClaimFinish + ROWS.judgmentCancel),
-    /** LLM の無料枠いっぱいまで判定し、全部が「知らせる」で、通知して、承認される。 */
+    inbox: slots * ROWS_PER_INBOX_EVENT,
+    /**
+     * LLM の無料枠いっぱいまで判定し、全部が「知らせる」になる。どの予定も、あとで変わって
+     * 前の版の提案を無効にし、通知を取り下げ、残した通知のボタンを付け替える。
+     * 通知の時刻の callback は、そのたびに送信箱を流し、3 件を送ろうとして失敗する。
+     */
     judged:
       judged *
       (ROWS.judged +
@@ -160,11 +199,14 @@ function worstRowsPerDay(deleteRows: "measured" | "structural" | "pessimistic") 
         ROWS.scheduleRun +
         ROWS.reminderDue +
         ROWS.outboxQueue +
-        ROWS.outboxSettle +
-        ROWS.approvalEnqueue +
-        ROWS.approvalApply),
+        ROWS.outboxWithdraw +
+        ROWS.outboxRelink +
+        ROWS.proposalInvalidate +
+        DAILY_LIMIT * ROWS.outboxAttempt),
+    /** 承認。ボタンは届いた通知にしか無いので、1 日に送れる 3 件まで。 */
+    approval: DAILY_LIMIT * (ROWS.approvalEnqueue + ROWS.approvalApply),
     /** 削除が毎回、上限まで消す（履歴の 6 表の合計 + 記録の 3 表）。 */
-    prune: RUNS_PER_DAY * pruneRowsPerRun,
+    prune: RUNS_PER_DAY * pruneRowsPerRun(deleteRows),
     /** カレンダーを 1 回、上限まで読み直す（最初の同期・控えを失ったとき）。受信箱の件数とは別に入る。 */
     calendarResync: MAX_PAGES * PAGE_SIZE * ROWS.calendarChange,
   };
@@ -181,24 +223,36 @@ describe("書き込みの行数の最悪値（式）", () => {
   it("全部の step が同時に上限に張り付いても、削除を多めに 1 件 6 行と数えても、10 万行/日を超えない", () => {
     // README・docs/free-tier.md の表と同じ数字。設定を変えたら、文書も直す。
     expect(worstRowsPerDay("pessimistic")).toEqual({
-      fixed: 1_440,
+      fixed: 2_592,
       inbox: 21_120,
-      judged: 19_305,
-      prune: 41_472,
+      judged: 21_021,
+      approval: 24,
+      prune: 46_080,
       calendarResync: 5_000,
-      total: 88_337,
+      total: 95_837,
     });
     expect(worstRowsPerDay("pessimistic").total).toBeLessThanOrEqual(FREE_ROWS_WRITTEN_PER_DAY);
   });
 
   it("削除を、表の行 + 索引の数（構造上の上限）で数えると、8 万行/日（余裕 2 割）に収まる", () => {
     expect(historyPruneRowsStructural()).toBe(265);
-    expect(worstRowsPerDay("structural")).toMatchObject({ prune: 27_552, total: 74_417 });
+    expect(worstRowsPerDay("structural")).toMatchObject({ prune: 29_088, total: 78_845 });
     expect(worstRowsPerDay("structural").total).toBeLessThanOrEqual(TARGET_ROWS_PER_DAY);
   });
 
-  it("削除を手元の実測（1 件 1 行）で数えると、約 5.4 万行/日", () => {
-    expect(worstRowsPerDay("measured")).toMatchObject({ prune: 6_912, total: 53_777 });
+  it("削除を手元の実測（1 件 1 行）で数えると、約 5.7 万行/日", () => {
+    expect(worstRowsPerDay("measured")).toMatchObject({ prune: 7_680, total: 57_437 });
+  });
+
+  it("並行する巡回: 余裕は、上限に張り付いた巡回の何本分か", () => {
+    // 巡回 1 回が 30 秒を超えると、SDK が同じ巡回をもう 1 本始める。式の 96 回には入れていない。
+    // 余分な 1 本 = 巡回ごとの 27 + 受信箱 20 件 × 11 + 削除 80 行 × 6 = 727 行。
+    expect(extraRunRows()).toBe(727);
+    const spare = FREE_ROWS_WRITTEN_PER_DAY - worstRowsPerDay("pessimistic").total;
+    expect(spare).toBe(4_163);
+    expect(Math.floor(spare / extraRunRows())).toBe(5);
+    // 削除する行が無く、受信箱も空の巡回（ふだんの巡回）が余分に走ったときは、1 本 27 行。
+    expect(fixedRowsPerRun()).toBe(27);
   });
 
   it("削除は流入に追いつく（1 日に消せる行数 ≧ 1 日に増える行数の上限）", () => {
@@ -220,6 +274,14 @@ describe("書き込みの行数の最悪値（式）", () => {
     // 指示の書き換えの記録は人が変えた回数だけ（数に入れない）。
     expect(inbox + judgments + 3 * perJudged).toBe(5_556);
     expect(total).toBeGreaterThanOrEqual(inbox + judgments + 3 * perJudged);
+    // 表の順（受信箱 → 準備タスク → 提案 → 送信箱 → 判定）の取り分。前の表が流入の上限まで使っても、
+    // 後ろの表に、その表の流入より多く残る。
+    const afterInbox = total - perTable;
+    expect(afterInbox).toBe(3_360);
+    expect(afterInbox).toBeGreaterThanOrEqual(3 * perJudged);
+    const forJudgments = total - inbox - 3 * perJudged;
+    expect(forJudgments).toBe(2_124);
+    expect(forJudgments).toBeGreaterThanOrEqual(judgments);
 
     // 巡回と LLM の記録（30 日で消す）。
     const { patrolRuns, llmCalls } = runlogConfig.pruneLimits;
@@ -227,7 +289,8 @@ describe("書き込みの行数の最悪値（式）", () => {
     // LLM の記録: 成功 429 + 切り替えの前の失敗（OpenRouter の 50 回まで）+ どこも使えなかった巡回の 2 行。
     const llmRows = judged + llmEstimate.freePerDay.openrouter!.limit + 2 * RUNS_PER_DAY;
     expect(llmRows).toBe(671);
-    expect(llmCalls * RUNS_PER_DAY).toBeGreaterThanOrEqual(llmRows);
+    // 見積もりの 2 倍まで追いつく（1 回のトークンが見積もりより少なく、多く呼べたとき）。
+    expect(llmCalls * RUNS_PER_DAY).toBeGreaterThanOrEqual(2 * llmRows);
   });
 });
 
@@ -271,6 +334,9 @@ const fakeAi = {
   }),
 };
 
+/** ntfy（架空の宛先）が失敗を返すか。 */
+let ntfyFails = false;
+
 /** Google と ntfy（架空の宛先）への fetch を差し替える。外には出ない。 */
 function mockFetch(): void {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -282,7 +348,9 @@ function mockFetch(): void {
       return Response.json({ timeZone: "Asia/Tokyo", items: ITEMS });
     }
     if (new URL(request.url).host === "ntfy.invalid") {
-      return new Response('{"id":"x"}', { status: 200 });
+      return ntfyFails
+        ? new Response("架空の障害", { status: 500 })
+        : new Response('{"id":"x"}', { status: 200 });
     }
     throw new Error("想定していない宛先");
   });
@@ -436,36 +504,63 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
     recordedTotals.push(sum(idle.recorded));
   });
 
-  it("通知の時刻: 1 件につき、出来事 8 + 貯める 6 行。送信は 1 件 4 行（1 日 3 件まで）", async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
+  it("通知の時刻: 1 件につき、出来事 8 + 貯める 6 行。送信は 1 回 4 行（失敗して送り直すときも同じ）", async () => {
+    // ntfy が失敗する巡回: 3 件を送ろうとして、送信待ちに戻す。
+    ntfyFails = true;
     const due = await patrolMeasured(jst("2027-03-10T14:30:00"));
-
+    ntfyFails = false;
     expect(due.steps.reminder).toBe(EVENTS * (ROWS.reminderDue + ROWS.outboxQueue));
-    expect(due.steps.outbox).toBe(3 * ROWS.outboxSettle);
+    expect(due.steps.outbox).toBe(DAILY_LIMIT * ROWS.outboxAttempt);
     recordedTotals.push(sum(due.recorded));
+
+    // ntfy が直った巡回: 3 件を送る（1 日 3 件まで）。
+    const sent = await patrolMeasured(jst("2027-03-10T14:40:00"));
+    expect(sent.steps.reminder).toBe(0);
+    expect(sent.steps.outbox).toBe(DAILY_LIMIT * ROWS.outboxAttempt);
+    recordedTotals.push(sum(sent.recorded));
+  });
+
+  it("予定の変更: 前の版の提案の無効化 1 行、送信待ちの通知の取り下げ 2 行", async () => {
+    // 送信待ちの通知がある予定（最後の 1 件）の開始を、先へ動かす。
+    const start = jst("2027-03-10T16:30:00");
+    ITEMS[EVENTS - 1] = {
+      ...ITEMS[EVENTS - 1],
+      updated: "2027-03-10T05:45:00.000Z",
+      start: { dateTime: new Date(start).toISOString() },
+      end: { dateTime: new Date(start + 30 * MINUTE).toISOString() },
+    };
+    const changed = await patrolMeasured(jst("2027-03-10T14:50:00"));
+
+    expect(changed.steps.calendar).toBe(ROWS.calendarState + ROWS.calendarChange);
+    expect(changed.steps.inbox).toBe(
+      ROWS.inboxClaimFinish + ROWS.judgmentCancel + ROWS.judged + ROWS.proposalInvalidate,
+    );
+    // 取り下げ 2 行 + 新しい版の予約 1 行（SQL の分）。
+    expect(changed.steps.reminder).toBe(ROWS.outboxWithdraw + 1);
+    recordedTotals.push(sum(changed.recorded));
   });
 
   it("GET /admin/status の patrols.writes に、直近 24 時間の巡回が変えた行数が出る", async () => {
-    const now = jst("2027-03-10T14:31:00");
+    const now = jst("2027-03-10T14:51:00");
     setNow(now);
     const status = await inAgent(AGENT, (storage) => buildStatus(storage.sql, now));
 
-    expect(recordedTotals).toHaveLength(4);
+    expect(recordedTotals).toHaveLength(6);
     expect(status.patrols.writes).toEqual({
       window: { from: new Date(T0).toISOString(), to: new Date(now).toISOString() },
-      runs: 4,
+      runs: 6,
       rowsChanged: recordedTotals.reduce((total, rows) => total + rows, 0),
       maxPerRun: Math.max(...recordedTotals),
     });
     // 24 時間より前の巡回は数えない。
     const later = await inAgent(AGENT, (storage) => buildStatus(storage.sql, T0 + DAY + MINUTE));
-    expect(later.patrols.writes).toMatchObject({ runs: 3 });
+    expect(later.patrols.writes).toMatchObject({ runs: 5 });
   });
 
-  it("削除: 1 回に消すのは 6 表の合計で 60 行まで。前の表から使う。実測は 1 件 1 行", async () => {
+  it("削除: 1 回に消すのは 6 表の合計で 60 行まで。予定名・案を持つ表から使う。実測は 1 件 1 行", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    // 90 日を過ぎ、どの予定も始まっている。受信箱 41 行・判定 20 行・送信箱 20 行・提案 20 行・準備タスク 1 行。
-    const later = jst("2027-03-10T15:00:00") + 200 * DAY;
+    // 90 日を過ぎ、どの予定も始まっている。受信箱 42 行・準備タスク 1 行・提案 21 行・送信箱 20 行・判定 20 行。
+    const later = jst("2027-03-10T16:30:00") + 200 * DAY;
     await inAgent(AGENT, (storage) => {
       const sql = storage.sql;
       const measure = () => {
@@ -475,27 +570,28 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
         vi.mocked(sql.exec).mockRestore();
         return { counts, written: rows.written };
       };
+      // 受信箱 → 準備タスク → 提案 → 送信箱 → 判定 の順に使う。
       const first = measure();
       expect(first.counts).toEqual({
         inboxEvents: 25,
         prepTasks: 1,
-        judgments: 20,
-        notifications: 14,
-        approvals: 0,
+        approvals: 21,
+        notifications: 13,
+        judgments: 0,
         instructionChanges: 0,
       });
       expect(first.written).toBe(memoryConfig.pruneTotalPerRun);
 
       const second = measure();
       expect(second.counts).toEqual({
-        inboxEvents: 16,
+        inboxEvents: 17,
         prepTasks: 0,
-        judgments: 0,
-        notifications: 6,
-        approvals: 20,
+        approvals: 0,
+        notifications: 7,
+        judgments: 20,
         instructionChanges: 0,
       });
-      expect(second.written).toBe(42);
+      expect(second.written).toBe(44);
       expect(measure()).toMatchObject({ written: 0 });
     });
   });
@@ -505,16 +601,16 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
       const sql = storage.sql;
       const rows = (table: string) =>
         sql.exec<{ n: number }>(`SELECT count(*) AS n FROM ${table}`).one().n;
-      // 巡回 4 行・LLM の記録 20 行。
-      expect([rows("patrol_runs"), rows("llm_calls")]).toEqual([4, 20]);
-      const later = jst("2027-03-10T15:00:00") + 200 * DAY;
+      // 巡回 6 行・LLM の記録 21 行。
+      expect([rows("patrol_runs"), rows("llm_calls")]).toEqual([6, 21]);
+      const later = jst("2027-03-10T16:30:00") + 200 * DAY;
       const count = countRows(storage);
       pruneRunlog(sql, later);
       expect(count().written).toBe(
         runlogConfig.pruneLimits.patrolRuns + runlogConfig.pruneLimits.llmCalls,
       );
       vi.mocked(sql.exec).mockRestore();
-      expect([rows("patrol_runs"), rows("llm_calls")]).toEqual([2, 12]);
+      expect([rows("patrol_runs"), rows("llm_calls")]).toEqual([4, 5]);
       pruneRunlog(sql, later);
       pruneRunlog(sql, later);
       expect([rows("patrol_runs"), rows("llm_calls")]).toEqual([0, 0]);

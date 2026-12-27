@@ -18,11 +18,12 @@ export const runlogConfig = {
    * 30 日分をまとめて消し、書き込み枠（10 万行/日）を使う。残りは次の巡回で消す。
    * 1 日に消せる行数（× 96 回）は、1 日に増える行数より多い:
    * - patrol_runs 2 行/回: 増えるのは巡回 1 回に 1 行。
-   * - llm_calls 8 行/回 = 768 行/日: 増えるのは、LLM の無料枠で呼べる約 429 回 + 切り替えで失敗した
-   *   分（多くて 50）+ どの提供元も使えなかった巡回の 2 行 × 96 = 約 671 行/日。
+   * - llm_calls 16 行/回 = 1,536 行/日: 増えるのは、LLM の無料枠で呼べる約 429 回 + 切り替えで失敗した
+   *   分（多くて 50）+ どの提供元も使えなかった巡回の 2 行 × 96 = 約 671 行/日。429 回は 1 回 2,000 + 300
+   *   トークンの見積もりなので、入力が短くて 2 倍呼べても追いつくよう、倍にしてある。
    * - control_events 2 行/回: 増えるのは、人が停止・再開した回数。
    */
-  pruneLimits: { patrolRuns: 2, llmCalls: 8, controlEvents: 2 },
+  pruneLimits: { patrolRuns: 2, llmCalls: 16, controlEvents: 2 },
   /** 書き込みの行数を集計する期間（GET /admin/status の patrols.writes）。無料枠の 1 日に合わせる。 */
   writesWindowMs: DAY_MS,
 } as const;
