@@ -24,12 +24,14 @@ import { inAgent } from "./runlog-helpers";
 
 const AGENT = "write-budget";
 const DEFER_AGENT = "write-budget-defer";
+const RESTORE_AGENT = "write-budget-restore";
 
 // 時計を止める前に、Agent を実時刻で起こしておく（test/approval-wired.test.ts と同じ理由）。
 // 止める日時は実時刻より先にする。過去にすると、予約のアラームが実時間ですぐ鳴り続ける。
 beforeAll(async () => {
   await inAgent(AGENT, () => {});
   await inAgent(DEFER_AGENT, () => {});
+  await inAgent(RESTORE_AGENT, () => {});
 });
 
 afterEach(() => {
@@ -84,6 +86,11 @@ const ROWS = {
   outboxAttempt: 4,
   /** 実測。送信待ちの通知の取り下げ（予定が変わった・消えた）。期限切れも同じ形の 1 文。 */
   outboxWithdraw: 2,
+  /**
+   * 実測。取り下げた通知を送信待ちに戻す（消えて、同じ版のまま戻った予定。ボタンの付け替えも同じ 1 文）。
+   * 戻すには、判定のし直し（LLM の 1 回）が要る。判定 1 件につき、貯める（6 行）か戻す（3 行）のどちらか。
+   */
+  outboxRestore: 3,
   /** 概算（README の「無料枠（概算）」の +1 行。ここでは測っていない）。残した通知のボタンの付け替え。 */
   outboxRelink: 1,
   /** 実測。予定が変わった・消えたときの、前の版の提案の無効化。 */
@@ -197,7 +204,8 @@ function judgedRows(): number {
     ROWS.scheduleCreate +
     ROWS.scheduleRun +
     ROWS.reminderDue +
-    ROWS.outboxQueue +
+    // 貯めるか、取り下げた行を戻すか。多いほうで数える。
+    Math.max(ROWS.outboxQueue, ROWS.outboxRestore) +
     ROWS.outboxWithdraw +
     ROWS.outboxRelink +
     ROWS.proposalInvalidate +
@@ -743,5 +751,80 @@ describe("書き込みの行数の実測（枠切れで回す・控えを消す�
     // どの予定も終わったあと。Google は終わった予定を返さない。
     const ended = await patrol(jst("2027-03-10T18:00:00"), []);
     expect(ended.steps.calendar).toBe(ROWS.calendarState + (EVENTS - 1) * ROWS.calendarPrune);
+  });
+});
+
+// ISH-333 が足した書き込み: 同じ版の「追加」の据え置きと、取り下げた通知を戻す UPDATE。別の Agent で、順に流す。
+describe("書き込みの行数の実測（据え置き・取り下げた通知を戻す）", () => {
+  const COUNT = 3;
+  const items: Item[] = ITEMS.slice(0, COUNT).map((item, index) => ({
+    ...item,
+    id: `restore-${index}`,
+  }));
+
+  const patrol = (atMs: number, listed: Item[]): Promise<Measured> => {
+    Object.assign(active, { agent: RESTORE_AGENT, items: listed, ai: fakeAi });
+    return patrolMeasured(atMs).finally(() => {
+      Object.assign(active, { agent: AGENT, items: ITEMS, ai: fakeAi });
+      ntfyFails = false;
+    });
+  };
+
+  it("消えて同じ版のまま戻った予定: 取り下げた通知を戻す", async () => {
+    await patrol(jst("2027-03-10T09:00:00"), items);
+    // 通知の時刻。ntfy が失敗し、3 件とも送信待ちに残る。
+    ntfyFails = true;
+    await patrol(jst("2027-03-10T14:30:00"), items);
+    // 1 件が消える: 通知を取り下げる。
+    ntfyFails = true;
+    const removed = await patrol(jst("2027-03-10T14:35:00"), items.slice(1));
+    expect(removed.steps).toMatchObject({ calendar: 7, inbox: 6, reminder: 2 });
+    // 同じ版のまま戻る: 判定し直し、取り下げた通知を戻す。
+    ntfyFails = true;
+    const back = await patrol(jst("2027-03-10T14:40:00"), items);
+    expect(back.steps.calendar).toBe(ROWS.calendarState + ROWS.calendarChange);
+    // 判定し直す（LLM を呼ぶ）。新しく判定する 1 件（15 行）より少ない。
+    expect(back.steps.inbox).toBe(11);
+    expect(back.steps.inbox).toBeLessThanOrEqual(
+      ROWS.inboxClaimFinish + ROWS.judgmentCancel + ROWS.judged,
+    );
+    // 通知の時刻は過ぎているので、その場で通知する。行はすでにあり、取り下げた行を送信待ちに戻すだけ。
+    expect(back.steps.reminder).toBe(ROWS.outboxRestore);
+    const pending = await inAgent(
+      RESTORE_AGENT,
+      (storage) =>
+        storage.sql
+          .exec<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE status = 'pending'")
+          .one().n,
+    );
+    expect(pending).toBe(COUNT);
+  });
+
+  it("控えを失って入り直した「追加」: 判定を据え置く", async () => {
+    await inAgent(RESTORE_AGENT, (storage) => {
+      storage.sql.exec("DELETE FROM calendar_events");
+      storage.sql.exec("UPDATE calendar_sync_state SET generation = generation + 1");
+    });
+    ntfyFails = true;
+    const again = await patrol(jst("2027-03-10T14:45:00"), items);
+    expect(again.steps.calendar).toBe(ROWS.calendarState + COUNT * ROWS.calendarChange);
+    // 据え置く 1 件は 4 行（取る・結果・据え置きの書き込み）。LLM は呼ばない。受信箱の 1 件（11 行）の内。
+    expect(again.steps.inbox).toBe(COUNT * 4);
+    expect(again.steps.inbox).toBeLessThanOrEqual(
+      COUNT * (ROWS.inboxClaimFinish + ROWS.judgmentCancel),
+    );
+    expect(again.steps.reminder).toBe(0);
+    // 据え置いた判定は、入り直した出来事の ID を持つ。
+    const kept = await inAgent(
+      RESTORE_AGENT,
+      (storage) =>
+        storage.sql
+          .exec<{ n: number }>(
+            `SELECT count(*) AS n FROM judgments WHERE status = 'active' AND inbox_event_id IN
+             (SELECT id FROM inbox_events ORDER BY id DESC LIMIT ${COUNT})`,
+          )
+          .one().n,
+    );
+    expect(kept).toBe(COUNT);
   });
 });
