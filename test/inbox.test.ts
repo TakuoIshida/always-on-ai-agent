@@ -4,12 +4,20 @@ import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import { migration as m0009 } from "../src/db/migrations/0009_inbox_defer";
+import { migration as m0011 } from "../src/db/migrations/0011_inbox_defer_tries";
 import { migrations } from "../src/db/migrations";
 import { type InboxConfig, inboxConfig } from "../src/inbox/config";
 import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
 import { InboxDeferError } from "../src/inbox/defer";
 import { createInboxStep } from "../src/inbox/step";
-import { claimEvent, enqueueEvent, finishEvent, runnableQuery } from "../src/inbox/store";
+import {
+  claimEvent,
+  deferEvent,
+  enqueueEvent,
+  finishEvent,
+  listRunnable,
+  runnableQuery,
+} from "../src/inbox/store";
 import type { PatrolContext } from "../src/patrol/run";
 
 afterEach(() => {
@@ -676,6 +684,82 @@ describe("回数に数えずに次の巡回へ回す（ISH-327）", () => {
   });
 });
 
+describe("試して回した出来事は、回した列の後ろへ並べ直す（ISH-332）", () => {
+  const FAR = Date.now() + 7 * 24 * 60 * 60_000;
+
+  it("tried の出来事は後ろへ回る。試さずに回した出来事と、回していない出来事の順は変わらない", async () => {
+    quiet();
+    await withInbox("defer-tried", async (context) => {
+      const { storage } = context;
+      for (const key of ["a", "b", "c"]) {
+        enqueueEvent(storage, { type: "test.wait", dedupeKey: key, payload: null });
+      }
+      const order: string[] = [];
+      let waits = 0;
+      const step = createInboxStep({
+        "test.wait": (event) => {
+          order.push(event.dedupeKey);
+          waits += 1;
+          // 巡回ごとに、最初の 1 件だけが「試して回した」。
+          throw new InboxDeferError("Test_unavailable", FAR, { tried: waits % 3 === 1 });
+        },
+        "test.note": (event) => void order.push(event.dedupeKey),
+      });
+
+      await step.run(context);
+      await step.run(context);
+      enqueueEvent(storage, { type: "test.note", dedupeKey: "new", payload: null });
+      await step.run(context);
+      await step.run(context);
+
+      expect(order).toEqual(
+        [
+          ["a", "b", "c"],
+          ["b", "c", "a"],
+          // 回していない出来事が先。
+          ["new", "c", "a", "b"],
+          // 試した回数が並んだら、古い順。
+          ["a", "b", "c"],
+        ].flat(),
+      );
+      expect(rows(storage).map((row) => [row.status, row.attempts])).toEqual([
+        ["pending", 0],
+        ["pending", 0],
+        ["pending", 0],
+        ["done", 1],
+      ]);
+    });
+  });
+
+  it("並びは索引のとおりで、並べ替えは起きない", async () => {
+    quiet();
+    await withInbox("defer-tried-plan", ({ storage }) => {
+      const sql = storage.sql;
+      for (const key of ["a", "b", "c", "d"]) {
+        enqueueEvent(storage, { type: "test.note", dedupeKey: key, payload: null });
+      }
+      const now = Date.now();
+      const defer = (id: number, tried: boolean) => {
+        const claim = claimEvent(sql, id, now, 60_000, 3);
+        if (claim.kind !== "claimed") throw new Error("unreachable");
+        expect(deferEvent(sql, claim.event, now, FAR, "Test_unavailable", tried)).toBe("deferred");
+      };
+      defer(1, true);
+      defer(1, true);
+      defer(2, true);
+      defer(3, false);
+
+      expect(listRunnable(sql, ["test.note"], now, 20).map((row) => row.id)).toEqual([4, 3, 2, 1]);
+      const plan = sql
+        .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${runnableQuery(1)}`, now, "test.note", 20)
+        .toArray()
+        .map((row) => row.detail);
+      expect(plan).toHaveLength(1);
+      expect(plan[0]).toContain("inbox_events_open");
+    });
+  });
+});
+
 describe("巡回の context（llmUnavailable の印）", () => {
   it("同じ context で 2 回 run しても、処理が書いた印は次の回に残らない", async () => {
     quiet();
@@ -708,9 +792,10 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
     expect(m0009.id).toBe(9);
     await withInbox("migration-0009", ({ storage }) => {
       const sql = storage.sql;
-      // 0008 までの形に戻す（0002 が作った索引と、defer_until の無い表）。
+      // 0008 までの形に戻す（0002 が作った索引と、defer_until・defer_tries の無い表）。
       sql.exec("DROP INDEX inbox_events_open");
       sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_until");
+      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_tries");
       sql.exec(
         "CREATE INDEX inbox_events_open ON inbox_events (id) WHERE status IN ('pending', 'processing')",
       );
@@ -761,6 +846,9 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
         .one().sql;
       expect(index).toContain("defer_until IS NOT NULL");
 
+      // いまの問い合わせは 0011 の列と索引を使うので、0011 も当ててから読む。
+      m0011.up(sql);
+
       // 作り直した索引で、開いている行だけを古い順に読める（完了・失敗は読まない）。
       const cursor = sql.exec<{ id: number }>(runnableQuery(1), now, "test.note", 20);
       const runnable = cursor.toArray().map((row) => row.id);
@@ -775,6 +863,78 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
       expect(
         enqueueEvent(storage, { type: "test.note", dedupeKey: "failed", payload: null }),
       ).toEqual({ id: before[2]!.id, created: false });
+    });
+  });
+});
+
+describe("マイグレーション 0011（行が入った DB に当てる）", () => {
+  it("0011 は 11 番目。回した行・回していない行を残したまま、列と索引を足す", async () => {
+    expect(migrations[10]).toBe(m0011);
+    expect(m0011.id).toBe(11);
+    await withInbox("migration-0011", ({ storage }) => {
+      const sql = storage.sql;
+      // 0010 までの形に戻す（0009 が作った索引と、defer_tries の無い表）。
+      sql.exec("DROP INDEX inbox_events_open");
+      sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_tries");
+      sql.exec(
+        `CREATE INDEX inbox_events_open ON inbox_events ((defer_until IS NOT NULL), id)
+         WHERE status IN ('pending', 'processing')`,
+      );
+      const now = Date.now();
+      const insert = (key: string, status: string, deferUntil: number | null) =>
+        sql.exec(
+          `INSERT INTO inbox_events
+             (type, dedupe_key, payload, status, attempts, defer_until, created_at, updated_at)
+           VALUES ('test.note', ?, '{"n":1}', ?, 0, ?, '2027-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z')`,
+          key,
+          status,
+          deferUntil,
+        );
+      insert("deferred-1", "pending", now + 60_000);
+      insert("done", "done", null);
+      insert("deferred-2", "pending", now + 60_000);
+      insert("pending", "pending", null);
+      insert("failed", "failed", now - 1);
+      const before = rows(storage);
+
+      m0011.up(sql);
+
+      // 行はそのまま。足した列は 0。
+      expect(rows(storage)).toEqual(before);
+      expect(
+        sql
+          .exec<{ defer_tries: number }>("SELECT defer_tries FROM inbox_events ORDER BY id")
+          .toArray()
+          .map((row) => row.defer_tries),
+      ).toEqual([0, 0, 0, 0, 0]);
+      const index = sql
+        .exec<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name = 'inbox_events_open'")
+        .one().sql;
+      expect(index).toContain("defer_tries");
+
+      // 作り直した索引で、開いている行だけを、今までの順（回していない → 回した、古い順）に読める。
+      const cursor = sql.exec<{ id: number }>(runnableQuery(1), now, "test.note", 20);
+      expect(cursor.toArray().map((row) => row.id)).toEqual([
+        before[3]!.id,
+        before[0]!.id,
+        before[2]!.id,
+      ]);
+      expect(cursor.rowsRead).toBe(3);
+
+      // 当てたあとも、取る・回す・終える、が動く。
+      const claim = claimEvent(sql, before[0]!.id, now, 60_000, 3);
+      if (claim.kind !== "claimed") throw new Error("unreachable");
+      expect(deferEvent(sql, claim.event, now, now + 60_000, "Test_unavailable", true)).toBe(
+        "deferred",
+      );
+      expect(listRunnable(sql, ["test.note"], now, 20).map((row) => row.id)).toEqual([
+        before[3]!.id,
+        before[2]!.id,
+        before[0]!.id,
+      ]);
+      const next = claimEvent(sql, before[2]!.id, now, 60_000, 3);
+      if (next.kind !== "claimed") throw new Error("unreachable");
+      expect(finishEvent(sql, next.event, "done", now, null)).toBe(true);
     });
   });
 });

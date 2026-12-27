@@ -136,6 +136,8 @@ EVAL_PROVIDER=openrouter EVAL_OPENROUTER_REASONING=send pnpm eval
 - `empty_response`・`truncated` で切り替える理由: 答えそのものが無い。判定は temperature 0 で呼ぶので、同じ提供元を次の巡回で試しても同じになりやすい。出力が毎回切れるモデルでは、判定のたびに OpenRouter の枠を使う（`llm_calls` の `truncated` で分かる）。
 - 全部失敗したら、最後に試した提供元の失敗の種類を返す。
 - **どの提供元も使えなかったか**は `isLlmUnavailable(result)` で分かる。試した提供元がすべて `rate_limit` / `provider_error` / `timeout` / `not_configured` で終わり、うち 1 つ以上が実際に呼んだ失敗（`not_configured` 以外）のとき true。応答が返った提供元が 1 つでもあれば false（入力が原因でありうる）。判定はこれを見て、失敗の回数に数えずに次の巡回へ回す（README の「枠切れ・障害」）。
+  - 要求が悪いときの 400 系（OpenRouter の 400・403）も `provider_error` で、true の側に入る。設定が原因の 400 と見分けられないため。
+  - ある予定だけが毎回この失敗になる場合は、判定の側で拾う。試す予定を順番に回し、同じ巡回でほかの予定が判定できているのにその予定だけ使えなければ、回数に数える（3 回で `failed`）。
 
 ## JSON の読み方
 

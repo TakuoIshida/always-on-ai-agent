@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProposal,
   getProposal,
@@ -1341,6 +1341,188 @@ describe("LLM の枠切れ・障害（ISH-327）", () => {
         error: "DeferExpired",
       });
       expect(getActiveJudgment(storage.sql, "evt-dentist")).toBeUndefined();
+    });
+  });
+});
+
+const isBad = (request: LlmRequest<Judgment>) => request.prompt.user.includes("架空の壊れた予定");
+const tries = (storage: DurableObjectStorage) =>
+  storage.sql
+    .exec<{ defer_tries: number }>("SELECT defer_tries FROM inbox_events ORDER BY id")
+    .toArray()
+    .map((row) => row.defer_tries);
+
+/** 壊れた予定だけ `provider_error`。ほかは「知らせる」。 */
+const onlyBadFails = () => fakeGenerate((request) => (isBad(request) ? "provider_error" : NOTIFY));
+
+describe("1 件だけが毎回 LLM のエラーになる（ISH-332）", () => {
+  // 前のテストが止めた時計（予定の開始時刻）を戻す。
+  beforeEach(() => {
+    vi.useRealTimers();
+  });
+
+  const BAD = { eventId: "evt-bad", title: "架空の壊れた予定" };
+  const BAD2 = { eventId: "evt-bad-2", title: "架空の壊れた予定その 2" };
+  const A = { eventId: "evt-a", title: "架空の面談 A" };
+  const B = { eventId: "evt-b", title: "架空の面談 B" };
+
+  it("毎回エラーになる 1 件が先頭でも、後ろの判定待ちは次の巡回で判定される", async () => {
+    await withJudge("poison", async (storage, context) => {
+      const logs = captureLogs();
+      const fake = onlyBadFails();
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1, BAD));
+      enqueue(storage, payload("added", V1, A));
+      enqueue(storage, payload("added", V1, B));
+
+      // 1 回目: 先頭の 1 件が使えず、印が立つ。後ろの 2 件は呼ばずに回す。
+      await step.run({ ...context });
+      expect(fake.requests).toHaveLength(1);
+      expect(inboxRows(storage)).toEqual([
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_provider_error" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
+      ]);
+      expect(tries(storage)).toEqual([1, 0, 0]);
+
+      // 2 回目: 呼んで回した 1 件は後ろへ回り、先に 2 件が判定される。
+      // そのあと同じ 1 件だけ使えないので、入力が原因として回数に数える。
+      await step.run({ ...context });
+      expect(fake.requests.map(isBad)).toEqual([true, false, false, true]);
+      expect(inboxRows(storage)).toEqual([
+        { status: "pending", attempts: 1, last_error: "JudgeLlm_provider_error" },
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+      ]);
+      expect(getActiveJudgment(storage.sql, "evt-a")).toMatchObject({ decision: "notify" });
+      expect(getActiveJudgment(storage.sql, "evt-b")).toMatchObject({ decision: "notify" });
+      expect(logs.events("judge").at(-1)).toEqual({
+        event: "judge",
+        result: "failed",
+        reason: "llm_unavailable_for_event",
+        failure: "provider_error",
+      });
+
+      // 残った 1 件だけでは、障害と見分けられない。回数に数えず、巡回 1 回につき 1 回だけ試す。
+      for (let round = 0; round < 5; round += 1) await step.run({ ...context });
+      expect(fake.requests).toHaveLength(9);
+      expect(inboxRows(storage)[0]).toEqual({
+        status: "pending",
+        attempts: 1,
+        last_error: "JudgeLlm_provider_error",
+      });
+    });
+  });
+
+  it("ほかの予定が判定されるたびに数え、3 回で failed になる。そのあとは LLM を呼ばない", async () => {
+    await withJudge("poison-failed", async (storage, context) => {
+      captureLogs();
+      const fake = onlyBadFails();
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1, BAD));
+      await step.run({ ...context });
+
+      for (let round = 0; round < 3; round += 1) {
+        enqueue(storage, payload("added", V1, { eventId: `evt-new-${round}`, title: "架空の会" }));
+        await step.run({ ...context });
+      }
+
+      expect(inboxRows(storage)).toEqual([
+        { status: "failed", attempts: 3, last_error: "JudgeLlm_provider_error" },
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+      ]);
+      const before = fake.requests.length;
+      await step.run({ ...context });
+      expect(fake.requests).toHaveLength(before);
+    });
+  });
+
+  it("毎回エラーになる予定が 2 件あっても、後ろの判定待ちは判定される", async () => {
+    await withJudge("poison-two", async (storage, context) => {
+      captureLogs();
+      const fake = onlyBadFails();
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1, BAD));
+      enqueue(storage, payload("added", V1, BAD2));
+      enqueue(storage, payload("added", V1, A));
+
+      for (let round = 0; round < 3; round += 1) await step.run({ ...context });
+
+      expect(inboxRows(storage).map((row) => row.status)).toEqual(["pending", "pending", "done"]);
+      // 巡回 1・2 回目は 1 回ずつ。3 回目は、判定 1 件 → 数える 1 件 → 印を立てる 1 件。
+      expect(fake.requests).toHaveLength(5);
+    });
+  });
+
+  it("本当の障害（全件が使えない）が 1 日を超えて続いても、failed にならず、回数も増えない。巡回 1 回の呼び出しは 1 件", async () => {
+    await withJudge("long-outage", async (storage, context) => {
+      captureLogs();
+      let answer: unknown = "provider_error";
+      const fake = fakeGenerate(() => answer);
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1, BAD));
+      enqueue(storage, payload("added", V1, A));
+      enqueue(storage, payload("added", V1, B));
+
+      // 巡回は 1 日に 96 回。
+      const rounds = 120;
+      for (let round = 0; round < rounds; round += 1) await step.run({ ...context });
+
+      expect(fake.requests).toHaveLength(rounds);
+      expect(inboxRows(storage).map((row) => [row.status, row.attempts])).toEqual([
+        ["pending", 0],
+        ["pending", 0],
+        ["pending", 0],
+      ]);
+      // 試す 1 件は、順番に回る。
+      expect(tries(storage)).toEqual([40, 40, 40]);
+
+      answer = NOTIFY;
+      await step.run({ ...context });
+      expect(inboxRows(storage)).toEqual([
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+      ]);
+    });
+  });
+
+  it("巡回の途中で枠が切れたら、数えるのは 1 件だけ。次の 1 件で印が立ち、残りは呼ばない", async () => {
+    await withJudge("mid-run-outage", async (storage, context) => {
+      captureLogs();
+      let answer: unknown = NOTIFY;
+      let left = 1;
+      const fake = fakeGenerate(() => {
+        if (left === 0) return answer === NOTIFY ? "rate_limit" : answer;
+        left -= 1;
+        return NOTIFY;
+      });
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      for (let index = 0; index < 5; index += 1) {
+        enqueue(storage, payload("added", V1, { eventId: `evt-${index}` }));
+      }
+
+      await step.run({ ...context });
+      expect(fake.requests).toHaveLength(3);
+      expect(inboxRows(storage)).toEqual([
+        { status: "done", attempts: 1, last_error: null },
+        { status: "pending", attempts: 1, last_error: "JudgeLlm_rate_limit" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_rate_limit" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
+      ]);
+
+      // 枠切れが続くあいだ、回数は増えない（巡回 1 回につき 1 件だけ試す）。
+      for (let round = 0; round < 6; round += 1) await step.run({ ...context });
+      expect(fake.requests).toHaveLength(9);
+      expect(inboxRows(storage).map((row) => row.attempts)).toEqual([1, 1, 0, 0, 0]);
+
+      // 枠が戻ると、すべて判定される。
+      left = 100;
+      await step.run({ ...context });
+      expect(inboxRows(storage).map((row) => row.status)).toEqual(Array(5).fill("done"));
     });
   });
 });
