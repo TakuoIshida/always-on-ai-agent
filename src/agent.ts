@@ -3,6 +3,7 @@ import { type ProposalView, viewProposal } from "./approval/proposals";
 import { type AcceptResult, acceptResponse, type ResponseAction } from "./approval/respond";
 import { runMigrations } from "./db/migrate";
 import { migrations } from "./db/migrations";
+import { type HistoryView, viewHistory } from "./memory/history";
 import {
   type InstructionsView,
   viewInstructions,
@@ -90,6 +91,14 @@ export class AlwaysOnAgent extends Agent<Env> {
   /** 管理用の受け口（POST /admin/pause・/admin/resume）から呼ぶ。 */
   adminSetPaused(paused: boolean): PauseState {
     return setPaused(this.ctx.storage.sql, paused, Date.now());
+  }
+
+  /**
+   * 管理用の受け口（GET /admin/history）から呼ぶ。読むだけ。停止中も見られる。
+   * 予定名・案の本文・承認の URL の材料は返さない（src/memory/history.ts）。
+   */
+  adminHistory(days: number): HistoryView {
+    return viewHistory(this.ctx.storage.sql, Date.now(), days);
   }
 
   /** 管理用の受け口（GET /admin/instructions）から呼ぶ。 */

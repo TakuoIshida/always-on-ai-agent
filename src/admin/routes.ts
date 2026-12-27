@@ -61,6 +61,7 @@ export function adminRoutes(env: AdminEnv): AdminRoutes {
       setPaused: async (paused) => (await agent()).adminSetPaused(paused),
     }),
     ...memoryAdminRoutes({
+      getHistory: async (days) => (await agent()).adminHistory(days),
       getInstructions: async () => (await agent()).adminGetInstructions(),
       setInstructions: async (text) => (await agent()).adminSetInstructions(text),
     }),
