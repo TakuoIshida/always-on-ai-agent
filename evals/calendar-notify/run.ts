@@ -18,7 +18,7 @@ export async function runEval(
     if (scores.length > 0 && options.delayMs) {
       await new Promise((resolve) => setTimeout(resolve, options.delayMs));
     }
-    // 本番の検証はそのまま通し、検証に渡った生の値だけを控える（採点は生の値で見る）。
+    // 本番の検証はそのまま通し、検証に渡った生の値も控える（採点は検証後の値と生の値の両方で見る）。
     let raw: unknown;
     const capturing: JudgeGenerate = (request) =>
       generate({

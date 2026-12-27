@@ -9,6 +9,7 @@ import { pruneInboxEvents, prunePrepTasks } from "./prune";
  *   sent_at）・取り下げ / 期限切れか（status = expired。取り下げは last_error = withdrawn）。
  * - 承認の履歴 = 提案（proposals）の行。どの提案に（id）・承認 / 却下が（status）・いつ（responded_at）。
  * - 指示の書き換えの記録 = instruction_changes。
+ * 外から見るのは viewHistory（GET /admin/history）。予定名・案の本文は返さない。
  * 履歴を判定の入力には使わない（自動学習はしない）。ここの関数を src/judge/ から呼ばない。
  */
 
@@ -126,4 +127,158 @@ export function pruneHistory(
     logEvent("memory_prune", counts);
   }
   return counts;
+}
+
+export type HistoryNotification = {
+  id: number;
+  /** 予定の ID。予定に結び付かない通知は null。 */
+  eventId: string | null;
+  /** 予定の開始（UNIX ミリ秒）。 */
+  eventStartsAt: number;
+  timing: string | null;
+  status: string;
+  /** 取り下げ（予定が変わった・消えた）で送らずに終えたか。 */
+  withdrawn: boolean;
+  /** 貯めた時刻（UNIX ミリ秒）。並びはこの順。 */
+  createdAt: number;
+  sentAt: number | null;
+};
+
+export type HistoryApproval = {
+  eventId: string;
+  /** 結果。pending / approved / rejected / invalidated / expired。 */
+  status: string;
+  createdAt: number;
+  respondedAt: number | null;
+  /** 返答した時刻。返答が無ければ、提案を作った時刻。並びはこの順。 */
+  at: number;
+};
+
+/** 同じ内容（予定の ID・開始時刻・timing）の通知が 2 件以上ある組。 */
+export type HistoryDuplicate = {
+  eventId: string;
+  eventStartsAt: number;
+  timing: string;
+  /** 送信箱の行の数（状態によらない）。 */
+  count: number;
+  /** そのうち送れた数。2 以上なら、同じ通知が重複して届いている。 */
+  sent: number;
+};
+
+export type HistoryView = {
+  days: number;
+  /** 見た範囲（UNIX ミリ秒）。since 以上の時刻の行を返す。 */
+  since: number;
+  until: number;
+  /** 通知・承認・重複の組の、それぞれの件数の上限。 */
+  limit: number;
+  /** 上限を超えて、古い側（重複の組は、件数の少ない側）を落としたか。 */
+  truncated: { notifications: boolean; approvals: boolean; duplicates: boolean };
+  notifications: HistoryNotification[];
+  approvals: HistoryApproval[];
+  duplicates: HistoryDuplicate[];
+};
+
+/** 上限より 1 件多く読んだ行（古い順）を、新しい側の上限までに切る。 */
+function newest<T>(rows: T[], limit: number): { rows: T[]; truncated: boolean } {
+  return { rows: rows.slice(Math.max(0, rows.length - limit)), truncated: rows.length > limit };
+}
+
+/**
+ * 直近 `days` 日の通知と承認の履歴を返す。読むだけで、何も書かない。ログにも出さない。
+ *
+ * - 返すのは ID・timing・状態・時刻だけ。予定名・準備タスクの案（proposals.title / suggestions）と、
+ *   承認の URL を作る材料（提案の ID）、送信箱の内部のキー（dedupe_key / sequence_id）、
+ *   失敗の理由（last_error）は読まない。
+ * - 通知: 貯めた時刻（created_at）が範囲に入る行。古い順。
+ * - 承認: 返答した時刻（無ければ作った時刻）が範囲に入る行。古い順。
+ * - 上限（limit）を超えたら、新しい側を残して `truncated` で示す。
+ * - 重複の組は、範囲の通知の全体から数える（上限で落とした通知も含む）。
+ */
+export function viewHistory(
+  sql: SqlStorage,
+  nowMs: number,
+  days: number,
+  options: { limit?: number } = {},
+): HistoryView {
+  if (!Number.isInteger(days) || days < 1 || days > memoryConfig.historyMaxDays) {
+    throw new RangeError("days が範囲の外");
+  }
+  const limit = options.limit ?? memoryConfig.historyLimit;
+  const since = nowMs - days * 24 * 60 * 60 * 1000;
+
+  const notifications = newest(
+    sql
+      .exec<{
+        id: number;
+        eventId: string | null;
+        eventStartsAt: number;
+        timing: string | null;
+        status: string;
+        withdrawn: number;
+        createdAt: number;
+        sentAt: number | null;
+      }>(
+        `SELECT * FROM (
+           SELECT id, event_id AS eventId, event_starts_at AS eventStartsAt, timing, status,
+                  (status = 'expired' AND last_error IS 'withdrawn') AS withdrawn,
+                  created_at AS createdAt, sent_at AS sentAt
+           FROM outbox INDEXED BY outbox_created
+           WHERE created_at >= ?
+           ORDER BY created_at DESC, id DESC LIMIT ?)
+         ORDER BY createdAt, id`,
+        since,
+        limit + 1,
+      )
+      .toArray(),
+    limit,
+  );
+
+  // 提案は、返答した時刻で範囲に入ることがあるので、作った時刻の索引は使わない
+  // （行は 90 日で消えるので、表は小さい）。
+  const approvals = newest(
+    sql
+      .exec<HistoryApproval>(
+        `SELECT eventId, status, createdAt, respondedAt, at FROM (
+           SELECT id, event_id AS eventId, status, created_at AS createdAt,
+                  responded_at AS respondedAt, COALESCE(responded_at, created_at) AS at
+           FROM proposals
+           WHERE COALESCE(responded_at, created_at) >= ?
+           ORDER BY at DESC, created_at DESC, id DESC LIMIT ?)
+         ORDER BY at, createdAt, id`,
+        since,
+        limit + 1,
+      )
+      .toArray(),
+    limit,
+  );
+
+  const duplicateRows = sql
+    .exec<HistoryDuplicate>(
+      `SELECT event_id AS eventId, event_starts_at AS eventStartsAt, timing,
+              COUNT(*) AS count, SUM(status = 'sent') AS sent
+       FROM outbox INDEXED BY outbox_created
+       WHERE created_at >= ? AND event_id IS NOT NULL AND timing IS NOT NULL
+       GROUP BY event_id, event_starts_at, timing
+       HAVING COUNT(*) >= 2
+       ORDER BY sent DESC, count DESC, MIN(created_at), event_id LIMIT ?`,
+      since,
+      limit + 1,
+    )
+    .toArray();
+
+  return {
+    days,
+    since,
+    until: nowMs,
+    limit,
+    truncated: {
+      notifications: notifications.truncated,
+      approvals: approvals.truncated,
+      duplicates: duplicateRows.length > limit,
+    },
+    notifications: notifications.rows.map((row) => ({ ...row, withdrawn: row.withdrawn === 1 })),
+    approvals: approvals.rows,
+    duplicates: duplicateRows.slice(0, limit),
+  };
 }

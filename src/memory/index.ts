@@ -1,11 +1,16 @@
-export { type MemoryBackend, memoryAdminRoutes } from "./admin";
+export { type MemoryBackend, memoryAdminRoutes, parseHistoryDays } from "./admin";
 export { memoryConfig } from "./config";
 export {
   findNotified,
+  type HistoryApproval,
+  type HistoryDuplicate,
+  type HistoryNotification,
+  type HistoryView,
   type NotificationSubject,
   type NotifiedRow,
   type PruneCounts,
   pruneHistory,
+  viewHistory,
 } from "./history";
 export {
   checkInstructions,

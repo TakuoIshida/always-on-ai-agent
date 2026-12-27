@@ -345,6 +345,9 @@ describe("指示の保存（writeInstructions / readInstructions）", () => {
 function routes() {
   const calls: string[] = [];
   const backend: MemoryBackend = {
+    getHistory: async () => {
+      throw new Error("呼ばれないはず");
+    },
     getInstructions: async () => ({
       instructions: "",
       chars: 0,

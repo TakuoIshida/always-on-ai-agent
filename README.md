@@ -215,7 +215,7 @@ LLM は `generateJson(env, { prompt, validate })`（`src/llm/index.ts`）だけ�
 - 自分の指示は system の決まった場所にだけ置く。保存と書き換えは、下の「指示と履歴」。
 - 上限: 予定名 200 文字、指示 1,000 文字（箇条書きにしたあと。保存できる指示は 500 文字までなので、切られない）。見えない文字（制御文字・向きを変える文字など）は空白にする。
 - 道具（tool）は渡さない。出力のうち使うのは `decision`・`timing`・`tasks` だけで、ほかの項目は読まずに捨てる。
-- 準備タスクの案は、3 件・1 件 60 文字まで。リンクとして働く案（スキーム付きの URL、`www.` で始まるもの、パス・クエリ・ポートを伴うドメイン、`mailto:` など）は案ごと捨てる（承認の「詳細を見る」に出るため）。ファイル名や製品名（`report.pdf`、`Node.js`）と見分けられない、名前だけのドメインの形は残す（「詳細を見る」は HTML をエスケープするので、リンクにはならない）。
+- 準備タスクの案は、3 件・1 件 60 文字まで。リンクとして働く案（スキーム付きの URL、`www.` で始まるもの、パス・クエリ・ポートを伴うドメイン、スキームの無い IP アドレス、パス・ポートを伴う `localhost`、`mailto:` など）は案ごと捨てる（承認の「詳細を見る」に出るため）。ファイル名や製品名（`report.pdf`、`Node.js`）と見分けられない、名前だけのドメインの形は残す（「詳細を見る」は HTML をエスケープするので、リンクにはならない）。
 - 案はあったがすべて捨てた「知らせる」（リンクだけの応答など）は、「黙る」として保存する。通知も提案も出さず、返答待ちの提案があれば無効にする。予定名の命令に引かれた疑いが強く、そのまま知らせると、予定名を書くだけで通知を出させられる。形は合っているので、形の崩れ（`invalid_response`）とは数えず、やり直さない。ログは `decision: "silent"` に `reason: "tasks_rejected"` と捨てた件数（`rejectedTasks`）が付き、ふつうの「黙る」と見分けられる。一部だけ捨てて案が残ったときは、残った案で「知らせる」。
 
 ### 判定の結果（`judgments`）
@@ -420,7 +420,38 @@ curl -sS -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary '' https:/
 - 0008 で足したのは、送信箱の `event_id`・`timing` の列と、索引 3 つ（`outbox_subject`・`outbox_created`・`proposals_created`）。いままでの送信箱の行には、`dedupe_key` から予定の ID と timing を埋める。
 - 「この予定に、この内容で、すでに通知したか」は、索引 `outbox_subject`（予定の ID・開始時刻・timing）を 1 回読んで引く（実測 1 行）。
 - **予定名と準備タスクの案**: 送信箱（通知の履歴）には入れない。提案（承認の履歴）には、承認の「詳細を見る」と準備タスクの登録に要るので、いままでどおり入っている。履歴のために足した写しは無く、提案の行ごと 90 日で消える。
-- 履歴を見る受け口は無い。
+- 履歴は `GET /admin/history` で見る（下）。
+
+### 履歴を見る（`GET /admin/history`）
+
+```sh
+# トークンは環境変数から渡す（値を履歴やファイルに書かない）。
+# 直近 7 日（既定）
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/history
+# 日数を指定する（1〜90）
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "https://<デプロイ先>/admin/history?days=30"
+# 同じ通知が重複して届いていないか（空の配列なら、重複なし）
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://<デプロイ先>/admin/history \
+  | jq '[.duplicates[] | select(.sent >= 2)]'
+```
+
+- 認証はほかの管理用の受け口と同じ（`ADMIN_TOKEN`。無し・誤りは 401 で、Agent を呼ばない）。
+- `days` は 1〜90 の整数。省くと 7。範囲の外・数字でない値・2 つ以上の指定は 400（`{ "error": "invalid_days", … }`。Agent を呼ばない）。
+- 読むだけ。停止中も見られる。応答の中身はログに出さない。時刻はすべて UNIX ミリ秒。
+
+| 応答の項目               | 中身                                                                                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `days`・`since`・`until` | 見た範囲。`since` 以上の時刻の行を返す                                                                                                                        |
+| `notifications`          | 通知（送信箱の行）。貯めた時刻（`createdAt`）の古い順。`id`・`eventId`・`eventStartsAt`・`timing`・`status`・`withdrawn`（取り下げか）・`createdAt`・`sentAt` |
+| `approvals`              | 承認（提案の行）。`at`（返答した時刻。返答が無ければ作った時刻）の古い順。`eventId`・`status`（結果）・`createdAt`・`respondedAt`・`at`                       |
+| `duplicates`             | 同じ内容（予定の ID・開始時刻・timing）の通知が 2 件以上ある組。`eventId`・`eventStartsAt`・`timing`・`count`（行の数）・`sent`（そのうち送れた数）           |
+| `limit`・`truncated`     | 件数の上限（500）と、`notifications`・`approvals`・`duplicates` のそれぞれが上限を超えたか                                                                    |
+
+- **重複の読み方**: `duplicates` の `sent` が 2 以上なら、同じ通知が重複して届いている。`count` が 2 以上でも `sent` が 1 以下なら、届いたのは 1 件まで（取り下げ・失敗のあとの貯め直しなど）。開始時刻をずらした予定への通知は、別の内容なので組にしない（上の「同じ内容を繰り返し通知しない」と同じ数え方）。
+- `status` は、通知が `pending`・`sending`・`sent`・`expired`・`failed`、承認が `pending`・`approved`・`rejected`・`invalidated`・`expired`。
+- **返さないもの**: 予定名・準備タスクの案・提案の ID（承認の URL の材料）・承認の URL・署名・トークン・送信箱の内部のキー（`dedupe_key`・`sequence_id`）・失敗の理由（`last_error`）・予定の版。
+- **上限は 500 件**（通知・承認・重複の組のそれぞれ）。超えたら新しい側の 500 件を返し、`truncated` の該当する項目が `true` になる（重複の組は、`sent`・`count` の多い側）。`duplicates` は、上限で落とした通知も含めて数える。通知は 1 日 3 件までなので、90 日でも約 270 件で収まる見込み。上限いっぱいでも応答は 250 KB ほど（見積もり）。
+- 承認を返答した時刻で範囲に入れるので、提案の表は索引を使わずに全体を読む（行は 90 日で消えるので小さい）。通知は索引 `outbox_created` の範囲だけを読む。
 
 ### 同じ内容を繰り返し通知しない
 
@@ -501,7 +532,7 @@ Agent の SQLite は `wrangler d1` で見られない。中身は、認証付き
 | `POST /admin/pause`  | 巡回・LLM・通知をすべて止める                                       |
 | `POST /admin/resume` | 再開する                                                            |
 
-指示の読み書き（`GET /admin/instructions`・`PUT /admin/instructions`）は、上の「指示と履歴」。
+指示の読み書き（`GET /admin/instructions`・`PUT /admin/instructions`）と、通知・承認の履歴（`GET /admin/history`）は、上の「指示と履歴」。
 
 ```sh
 # トークンは環境変数から渡す（値を履歴やファイルに書かない）。
