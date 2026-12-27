@@ -62,6 +62,7 @@ pnpm install
 
 - `pnpm typecheck` は、先に `wrangler types` で `worker-configuration.d.ts`（`Env` の型）を作る。`wrangler.jsonc` を変えたら流し直す。
 - `pnpm deploy` は pnpm 自身のコマンドなので、デプロイは `pnpm run deploy` と書く。
+- CI（`.github/workflows/ci.yml`）は、PR と main への push で `pnpm install --frozen-lockfile`・`pnpm check`・`pnpm deploy:dry-run`・`EVAL_DRY_RUN=1 pnpm eval` を流す。Secrets を使わず、デプロイはしない。
 - テストは `.dev.vars` の Secrets を使わない。`vitest.config.ts` が `GOOGLE_*`・`OPENROUTER_API_KEY`・`APPROVAL_SIGNING_KEY` を空で上書きするので、`.dev.vars` に本物の値があっても Google や OpenRouter に接続しない。外へ出る Secrets を足したら、同じ場所で空にする。
 
 ## 定期実行
