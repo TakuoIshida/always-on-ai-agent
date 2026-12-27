@@ -1,0 +1,53 @@
+# PR と main への push で検査を流す。デプロイはしない（CD は入れない）。
+# Secrets を使わない。外への接続は、依存の取得（npm レジストリ）だけ。
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # PR は古い実行を止める。main は全部のコミットを検査する。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # action はコミットの SHA で固定する（タグは書き換えられるため）。
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 版は package.json の packageManager（pnpm@10.19.0）から読む。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # package.json の engines は ">=24"。README の指定（Node.js 24）に合わせる。
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Check (typecheck / lint / format / test)
+        run: pnpm check
+
+      - name: Deploy dry-run (接続しない)
+        run: pnpm deploy:dry-run
+
+      - name: Eval dry-run (偽の LLM)
+        run: pnpm eval
+        env:
+          EVAL_DRY_RUN: "1"
