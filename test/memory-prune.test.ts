@@ -9,14 +9,21 @@ import { APPROVAL_RESPONDED, acceptResponse, applyResponse } from "../src/approv
 import { applyCalendarSync, type SyncInput } from "../src/calendar/sync";
 import { CALENDAR_EVENT_CHANGED, type CalendarEvent } from "../src/calendar/types";
 import { migration as m0010 } from "../src/db/migrations/0010_prune_indexes";
+import { migration as m0011 } from "../src/db/migrations/0011_judgments_prune_index";
 import { migrations } from "../src/db/migrations";
 import { inboxConfig } from "../src/inbox/config";
 import { createInboxStep } from "../src/inbox/step";
 import { claimEvent, deferEvent, enqueueEvent, finishEvent } from "../src/inbox/store";
 import { createCalendarJudgeHandler } from "../src/judge/handler";
-import { getActiveJudgment, readJudgmentRow, saveJudgment } from "../src/judge/store";
+import {
+  cancelJudgment,
+  getActiveJudgment,
+  listActiveNotifyJudgments,
+  readJudgmentRow,
+  saveJudgment,
+} from "../src/judge/store";
 import { memoryConfig, memoryStep, pruneHistory } from "../src/memory";
-import { prunePrepTasks } from "../src/memory/prune";
+import { pruneJudgments, prunePrepTasks } from "../src/memory/prune";
 import { outboxStep } from "../src/outbox/step";
 import type { PatrolContext } from "../src/patrol/run";
 import {
@@ -430,11 +437,13 @@ describe("1 回に消す件数の上限", () => {
         instructionChanges: 0,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       });
     });
-    // 30 行 × 5 表 × 多めに 6 行 = 900 行/回。96 回で 86,400 行/日（書き込み枠 10 万行の内）。
-    expect(memoryConfig.pruneLimit).toBe(30);
-    expect(memoryConfig.pruneLimit * 5 * 6 * 96).toBeLessThanOrEqual(100_000);
+    // 25 行 × 6 表 × 多めに 6 行 = 900 行/回。96 回で 86,400 行/日（書き込み枠 10 万行の内）。
+    expect(memoryConfig.pruneLimit).toBe(25);
+    expect(memoryConfig.pruneLimit * 6 * 6).toBeLessThanOrEqual(900);
+    expect(memoryConfig.pruneLimit * 6 * 6 * 96).toBeLessThanOrEqual(100_000);
     // 1 日に消せる行数は、受信箱に入る上限より多い（溜まり続けない）。
     expect(memoryConfig.pruneLimit * 96).toBeGreaterThan(inboxConfig.maxEventsPerRun * 96);
     const lines = logLines(log).filter((line) => line.includes('"event":"memory_prune"'));
@@ -447,6 +456,7 @@ describe("1 回に消す件数の上限", () => {
         instructionChanges: 0,
         inboxEvents: 5,
         prepTasks: 5,
+        judgments: 0,
       },
       {
         event: "memory_prune",
@@ -455,6 +465,7 @@ describe("1 回に消す件数の上限", () => {
         instructionChanges: 0,
         inboxEvents: 2,
         prepTasks: 2,
+        judgments: 0,
       },
     ]);
   });
@@ -481,10 +492,11 @@ describe("1 回に消す件数の上限", () => {
         instructionChanges: 0,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       });
       expect(rows().written).toBe(0);
-      // 実測 13 行（表の大きさによらない）。
-      expect(rows().read).toBeLessThanOrEqual(13);
+      // 実測 17 行（表の大きさによらない）。
+      expect(rows().read).toBeLessThanOrEqual(17);
     });
   });
 
@@ -574,10 +586,11 @@ describe("消したあとも、同じ予定に通知を繰り返さない", () =
         T0,
       );
 
-      // 90 日後: 受信箱の行が消える。
+      // 90 日後: 受信箱の行も、判定の行も消える。
       vi.setSystemTime(NOON);
-      expect(pruneHistory(sql, NOON)).toMatchObject({ inboxEvents: 1 });
+      expect(pruneHistory(sql, NOON)).toMatchObject({ inboxEvents: 1, judgments: 1 });
       expect(count(storage, "inbox_events")).toBe(0);
+      expect(count(storage, "judgments")).toBe(0);
 
       // 予定は続いているので、取得に出る。控えと同じなので、出来事は入らない。
       expect(applyCalendarSync(storage, syncInput([event], NOON))).toMatchObject({
@@ -660,8 +673,13 @@ describe("消したあとも、同じ予定に通知を繰り返さない", () =
 
       // 90 日後: 受信箱の行も、送信箱の行も消える（重複排除の鍵が、どちらも無くなる）。
       vi.setSystemTime(NOON);
-      expect(pruneHistory(sql, NOON)).toMatchObject({ inboxEvents: 1, notifications: 1 });
+      expect(pruneHistory(sql, NOON)).toMatchObject({
+        inboxEvents: 1,
+        notifications: 1,
+        judgments: 1,
+      });
       expect(count(storage, "inbox_events") + count(storage, "outbox")).toBe(0);
+      expect(count(storage, "judgments")).toBe(0);
 
       // 同じ予約がもう一度動く。出来事は入り直すが、始まった予定なので何も貯めない。
       await onReminderDue(contextFor(storage), payload);
@@ -759,6 +777,509 @@ describe("準備タスクの削除の境目（prunePrepTasks）", () => {
       // 1 ms 進めば、残した行も消える。
       expect(prunePrepTasks(sql, NOON + 1, NOON + 1 - RETENTION, 10)).toBe(1);
       expect(prepEvents(storage)).toEqual([]);
+    });
+  });
+});
+
+type SeedJudgment = {
+  eventId: string;
+  startsAt: number;
+  /** 最後に書いた時刻。 */
+  updatedAt: number;
+  kind?: "notify" | "silent" | "cancelled";
+  inboxEventId?: number;
+  version?: string;
+  proposalId?: string | null;
+};
+
+/** 判定を 1 行入れる（有効な「知らせる」・「黙る」、または取り消し）。 */
+function seedJudgment(storage: DurableObjectStorage, input: SeedJudgment): void {
+  const target = {
+    eventId: input.eventId,
+    eventVersion: input.version ?? V1,
+    startsAt: input.startsAt,
+    endsAt: input.startsAt + HOUR,
+    allDay: false,
+    inboxEventId: input.inboxEventId ?? 1,
+  };
+  const kind = input.kind ?? "notify";
+  const written =
+    kind === "cancelled"
+      ? cancelJudgment(storage.sql, target, input.updatedAt)
+      : saveJudgment(
+          storage.sql,
+          target,
+          {
+            decision: kind,
+            timing: kind === "notify" ? "one_hour_before" : null,
+            proposalId: input.proposalId ?? null,
+          },
+          input.updatedAt,
+        );
+  expect(written).toBe(true);
+}
+
+const judgmentIds = (storage: DurableObjectStorage): string[] =>
+  storage.sql
+    .exec<{ k: string }>("SELECT event_id AS k FROM judgments ORDER BY event_id")
+    .toArray()
+    .map((row) => row.k);
+
+/** 判定の処理。LLM は、いつも「1 時間前に知らせる」と答える。 */
+const notifyJudgeStep = () => {
+  const attempt = { provider: "workers-ai", model: "@cf/fake/model", durationMs: 5 } as const;
+  const generate = vi.fn(
+    async (request: { validate: (raw: unknown) => { ok: boolean; value?: unknown } }) => ({
+      ok: true,
+      value: request.validate({
+        decision: "notify",
+        timing: "one_hour_before",
+        tasks: ["保険証を用意する"],
+      }).value,
+      provider: attempt.provider,
+      model: attempt.model,
+      attempts: [{ ...attempt, failure: null }],
+    }),
+  );
+  const step = createInboxStep({
+    [CALENDAR_EVENT_CHANGED]: createCalendarJudgeHandler({
+      generate: () => generate as never,
+      createProposal,
+      invalidateProposals: invalidateProposalsForEvent,
+    }),
+  });
+  return { step, generate };
+};
+
+/** ntfy への送信だけを通す。 */
+const ntfyOnly = () =>
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    if (new Request(input).url !== "https://ntfy.invalid/") throw new Error("想定していない宛先");
+    return new Response('{"id":"x"}', { status: 200 });
+  });
+
+describe("判定（judgments）を 90 日で消す", () => {
+  it("90 日を過ぎ、予定が始まっている行を消す。有効な行も、取り消しの行も。ちょうど 90 日の行は残す", async () => {
+    await start("prune-judgments-boundary");
+    await inAgent("prune-judgments-boundary", (storage) => {
+      const sql = storage.sql;
+      const edge = NOON - RETENTION;
+      seedJudgment(storage, { eventId: "over-notify", startsAt: edge, updatedAt: edge - 1 });
+      seedJudgment(storage, {
+        eventId: "over-silent",
+        startsAt: edge,
+        updatedAt: edge - 1,
+        kind: "silent",
+      });
+      seedJudgment(storage, {
+        eventId: "over-cancelled",
+        startsAt: edge,
+        updatedAt: edge - 1,
+        kind: "cancelled",
+      });
+      // ちょうど開始時刻の予定は、始まっている。
+      seedJudgment(storage, { eventId: "over-now", startsAt: NOON, updatedAt: edge - 1 });
+      seedJudgment(storage, { eventId: "exact", startsAt: edge, updatedAt: edge });
+      seedJudgment(storage, { eventId: "recent", startsAt: NOON - DAY, updatedAt: NOON - 2 * DAY });
+
+      expect(pruneHistory(sql, NOON)).toEqual({
+        notifications: 0,
+        approvals: 0,
+        instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
+        judgments: 4,
+      });
+      expect(judgmentIds(storage)).toEqual(["exact", "recent"]);
+
+      // 1 ミリ秒たつと、ちょうど 90 日だった行が消える。
+      expect(pruneHistory(sql, NOON + 1)).toMatchObject({ judgments: 1 });
+      expect(judgmentIds(storage)).toEqual(["recent"]);
+    });
+  });
+
+  it("まだ始まっていない予定の行は、古くても消さない（有効な行も、取り消しの行も）。始まれば消える", async () => {
+    await start("prune-judgments-future");
+    await inAgent("prune-judgments-future", (storage) => {
+      const sql = storage.sql;
+      seedJudgment(storage, { eventId: "notify", startsAt: NOON + 1, updatedAt: OLD });
+      seedJudgment(storage, {
+        eventId: "silent",
+        startsAt: NOON + HOUR,
+        updatedAt: OLD,
+        kind: "silent",
+      });
+      seedJudgment(storage, {
+        eventId: "cancelled",
+        startsAt: NOON + HOUR,
+        updatedAt: OLD,
+        kind: "cancelled",
+      });
+
+      expect(pruneJudgments(sql, NOON, NOON - RETENTION, 10)).toBe(0);
+      expect(judgmentIds(storage)).toEqual(["cancelled", "notify", "silent"]);
+      // 通知の突き合わせが読む行（まだ始まっていない「知らせる」）は、そのまま読める。
+      expect(
+        listActiveNotifyJudgments(sql, { startsAfterMs: NOON }).map((row) => row.eventId),
+      ).toEqual(["notify"]);
+
+      // 1 ms 後に始まる予定は、1 ms 進めば消える。
+      expect(pruneJudgments(sql, NOON + 1, NOON + 1 - RETENTION, 10)).toBe(1);
+      expect(judgmentIds(storage)).toEqual(["cancelled", "silent"]);
+      expect(pruneHistory(sql, NOON + HOUR)).toMatchObject({ judgments: 2 });
+      expect(count(storage, "judgments")).toBe(0);
+    });
+  });
+
+  it("書き直した行は、書き直した時刻から 90 日残る", async () => {
+    await start("prune-judgments-rewrite");
+    await inAgent("prune-judgments-rewrite", (storage) => {
+      const sql = storage.sql;
+      seedJudgment(storage, { eventId: "evt-a", startsAt: OLD + HOUR, updatedAt: OLD });
+      // 始まった予定（長く続く予定）が変わり、取り消しの行に書き直した。
+      seedJudgment(storage, {
+        eventId: "evt-a",
+        startsAt: OLD + HOUR,
+        updatedAt: NOON - DAY,
+        kind: "cancelled",
+        inboxEventId: 2,
+      });
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 0 });
+      expect(pruneHistory(sql, NOON - DAY + RETENTION)).toMatchObject({ judgments: 0 });
+      expect(pruneHistory(sql, NOON - DAY + RETENTION + 1)).toMatchObject({ judgments: 1 });
+    });
+  });
+
+  it("1 回に消すのは上限まで。古い順に消し、残りは次の回に消す。ログは件数だけ", async () => {
+    const log = await start("prune-judgments-limit");
+    await inAgent("prune-judgments-limit", (storage) => {
+      for (let index = 0; index < 7; index += 1) {
+        // 予定の ID の順（主キーの順）と、時刻の順を逆にする。古い順は、書いた時刻で決まる。
+        seedJudgment(storage, {
+          eventId: `j-${index}`,
+          startsAt: OLD + HOUR,
+          updatedAt: OLD - index,
+        });
+      }
+      expect(pruneHistory(storage.sql, NOON, { limit: 5 })).toMatchObject({ judgments: 5 });
+      expect(judgmentIds(storage)).toEqual(["j-0", "j-1"]);
+      expect(pruneHistory(storage.sql, NOON, { limit: 5 })).toMatchObject({ judgments: 2 });
+      expect(pruneHistory(storage.sql, NOON, { limit: 5 })).toMatchObject({ judgments: 0 });
+    });
+    const lines = logLines(log).filter((line) => line.includes('"event":"memory_prune"'));
+    expect(lines.map((line) => JSON.parse(line))).toEqual([
+      {
+        event: "memory_prune",
+        notifications: 0,
+        approvals: 0,
+        instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
+        judgments: 5,
+      },
+      {
+        event: "memory_prune",
+        notifications: 0,
+        approvals: 0,
+        instructionChanges: 0,
+        inboxEvents: 0,
+        prepTasks: 0,
+        judgments: 2,
+      },
+    ]);
+  });
+
+  it("削除は流入に追いつく。1 回の書き込みは 900 行を超えない", () => {
+    // 6 表（送信箱・提案・指示の書き換えの記録・受信箱・準備タスク・判定）× 上限 × 多めに 6 行。
+    expect(memoryConfig.pruneLimit * 6 * 6).toBeLessThanOrEqual(900);
+    // 判定の行が増えるのは、受信箱の出来事 1 件につき多くて 1 行。受信箱に入る上限より多く消せる。
+    expect(memoryConfig.pruneLimit * 96).toBeGreaterThan(inboxConfig.maxEventsPerRun * 96);
+  });
+
+  it("消す行が無ければ、何も書かない。読む行数は、判定が溜まっていても増えない", async () => {
+    await start("prune-judgments-noop");
+    await inAgent("prune-judgments-noop", (storage) => {
+      const measure = () => {
+        const rows = countRows(storage);
+        expect(pruneJudgments(storage.sql, NOON, NOON - RETENTION, 25)).toBe(0);
+        const result = rows();
+        vi.mocked(storage.sql.exec).mockRestore();
+        return result;
+      };
+      const empty = measure();
+      for (let index = 0; index < 200; index += 1) {
+        seedJudgment(storage, {
+          eventId: `n-${index}`,
+          startsAt: NOON - DAY,
+          updatedAt: NOON - 2 * DAY - index,
+          kind: index % 2 === 0 ? "notify" : "cancelled",
+        });
+      }
+      const filled = measure();
+      expect(empty.written).toBe(0);
+      expect(filled).toEqual(empty);
+    });
+  });
+
+  it("書き込みの行数（実測）: 索引 judgments_updated の分は、判定の書き込み 1 回につき +1 行", async () => {
+    await start("prune-judgments-rows");
+    await inAgent("prune-judgments-rows", (storage) => {
+      const sql = storage.sql;
+      const measure = (run: () => void) => {
+        const rows = countRows(storage);
+        run();
+        const result = rows();
+        vi.mocked(sql.exec).mockRestore();
+        return result.written;
+      };
+      const write = (eventId: string, seq: number) => {
+        const startsAt = OLD + HOUR;
+        const cancel = measure(() =>
+          seedJudgment(storage, {
+            eventId,
+            startsAt,
+            updatedAt: OLD + seq,
+            kind: "cancelled",
+            inboxEventId: seq,
+          }),
+        );
+        const save = measure(() =>
+          seedJudgment(storage, { eventId, startsAt, updatedAt: OLD + seq + 1, inboxEventId: seq }),
+        );
+        return { cancel, save };
+      };
+      const withIndex = write("evt-a", 1);
+      const removeWithIndex = measure(() => pruneJudgments(sql, NOON, NOON - RETENTION, 25));
+      sql.exec("DROP INDEX judgments_updated");
+      const without = write("evt-b", 3);
+      m0011.up(sql);
+
+      // 判定の処理は、LLM の前に取り消しの行を書き、LLM のあとに有効な行へ書き直す。
+      expect(without).toEqual({ cancel: 1, save: 2 });
+      expect(withIndex).toEqual({ cancel: 2, save: 3 });
+      // 削除: SQLite が数えるのは 1 件 1 行（README では索引の分を多めに 6 行と見る）。
+      expect(removeWithIndex).toBe(1);
+    });
+  });
+
+  it("巡回の step（memory）が、実時刻で消す", async () => {
+    await start("prune-judgments-step");
+    await inAgent("prune-judgments-step", async (storage) => {
+      seedJudgment(storage, {
+        eventId: "old",
+        startsAt: OLD + HOUR,
+        updatedAt: NOON - RETENTION - 1,
+      });
+      seedJudgment(storage, { eventId: "new", startsAt: OLD + HOUR, updatedAt: NOON - RETENTION });
+      await memoryStep.run(contextFor(storage));
+      expect(judgmentIds(storage)).toEqual(["new"]);
+    });
+  });
+});
+
+describe("判定を消したあとも、ほかの処理が壊れない", () => {
+  it("古い出来事の見分け: 消した予定の古い出来事が残っていても、判定も提案も作らない。新しい出来事は、初めての予定と同じに判定する", async () => {
+    const T0 = NOON - RETENTION - 2 * DAY;
+    await start("prune-judgments-stale", T0);
+    await inAgent("prune-judgments-stale", async (storage) => {
+      const sql = storage.sql;
+      const startsAt = T0 + DAY;
+      const enqueue = (key: string, payload: unknown) =>
+        enqueueEvent(storage, { type: CALENDAR_EVENT_CHANGED, dedupeKey: key, payload }).id;
+
+      // 90 日より前: 古い版の出来事（未処理のまま残った、とする）と、新しい版の出来事。
+      const stale = enqueue("v0", { ...calendarPayload("evt-a", startsAt), updated: "v0" });
+      const newer = enqueue("v1", calendarPayload("evt-a", startsAt));
+      sql.exec("UPDATE inbox_events SET status = 'done' WHERE id = ?", newer);
+      seedJudgment(storage, { eventId: "evt-a", startsAt, updatedAt: T0, inboxEventId: newer });
+
+      // 消す前: 古い出来事は、ID の大小で見分けて、何も変えない。
+      expect(readJudgmentRow(sql, "evt-a")).toMatchObject({ inboxEventId: newer });
+      expect(stale).toBeLessThan(newer);
+
+      // 90 日後: 判定の行が消える。
+      vi.setSystemTime(NOON);
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 1 });
+      expect(readJudgmentRow(sql, "evt-a")).toBeUndefined();
+
+      // 残っていた古い出来事を処理する。比べる行は無いが、始まった予定なので LLM を呼ばない。
+      const first = notifyJudgeStep();
+      await first.step.run(contextFor(storage));
+      expect(first.generate).not.toHaveBeenCalled();
+      expect(getActiveJudgment(sql, "evt-a")).toBeUndefined();
+      expect(count(storage, "proposals")).toBe(0);
+      expect(listActiveNotifyJudgments(sql, { startsAfterMs: NOON })).toEqual([]);
+
+      // 同じ予定が先の日時へ動いた（新しい出来事。受信箱の ID は、消したあとも使い回さない）。
+      const moved = enqueue("v2", {
+        ...calendarPayload("evt-a", NOON + 2 * HOUR),
+        change: "updated",
+        updated: "v2",
+      });
+      expect(moved).toBeGreaterThan(newer);
+      const second = notifyJudgeStep();
+      await second.step.run(contextFor(storage));
+      expect(second.generate).toHaveBeenCalledTimes(1);
+      expect(getActiveJudgment(sql, "evt-a")).toMatchObject({
+        eventVersion: "v2",
+        decision: "notify",
+        startsAt: NOON + 2 * HOUR,
+      });
+      expect(readJudgmentRow(sql, "evt-a")).toMatchObject({ inboxEventId: moved });
+      expect(count(storage, "proposals")).toBe(1);
+    });
+  });
+
+  it("古い出来事の見分け: 残した行（まだ始まっていない予定）は、ID の大小・一致の比較がそのまま効く", async () => {
+    await start("prune-judgments-compare", OLD);
+    await inAgent("prune-judgments-compare", async (storage) => {
+      const sql = storage.sql;
+      const startsAt = NOON + 2 * HOUR;
+      const enqueue = (key: string, updated: string) =>
+        enqueueEvent(storage, {
+          type: CALENDAR_EVENT_CHANGED,
+          dedupeKey: key,
+          payload: { ...calendarPayload("evt-a", startsAt), updated },
+        }).id;
+      const stale = enqueue("v0", "v0");
+      const current = enqueue("v1", V1);
+      seedJudgment(storage, { eventId: "evt-a", startsAt, updatedAt: OLD, inboxEventId: current });
+
+      vi.setSystemTime(NOON);
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 0 });
+
+      // 古い出来事（ID が小さい）も、同じ出来事のやり直し（ID が同じ）も、LLM を呼ばず、何も変えない。
+      const { step, generate } = notifyJudgeStep();
+      await step.run(contextFor(storage));
+      expect(generate).not.toHaveBeenCalled();
+      expect(sql.exec("SELECT id, status FROM inbox_events ORDER BY id").toArray()).toEqual([
+        { id: stale, status: "done" },
+        { id: current, status: "done" },
+      ]);
+      expect(getActiveJudgment(sql, "evt-a")).toMatchObject({
+        eventVersion: V1,
+        judgedAt: OLD,
+        startsAt,
+      });
+      expect(readJudgmentRow(sql, "evt-a")).toMatchObject({ inboxEventId: current });
+    });
+  });
+
+  it("通知の突き合わせと重複の抑止: 残した判定は通知され、版が変わっても同じ通知を繰り返さない。消した判定は通知されない", async () => {
+    await start("prune-judgments-reminder", OLD);
+    await inAgent("prune-judgments-reminder", async (storage) => {
+      const sql = storage.sql;
+      const fetchSpy = ntfyOnly();
+      const startsAt = NOON + 30 * MINUTE;
+      // 90 日より前に判定した、まだ始まっていない予定と、始まった予定。
+      seedJudgment(storage, { eventId: "future", startsAt, updatedAt: OLD });
+      seedJudgment(storage, { eventId: "started", startsAt: OLD + HOUR, updatedAt: OLD });
+
+      vi.setSystemTime(NOON);
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 1 });
+      expect(judgmentIds(storage)).toEqual(["future"]);
+
+      // 通知の時刻（1 時間前）を過ぎているので、残した判定の通知が 1 件だけ送られる。
+      const cycle = async () => {
+        await createReminderStep().run(contextFor(storage));
+        await outboxStep.run(contextFor(storage));
+      };
+      await cycle();
+      expect(sql.exec("SELECT event_id, event_starts_at, status FROM outbox").toArray()).toEqual([
+        { event_id: "future", event_starts_at: startsAt, status: "sent" },
+      ]);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // 版だけが変わった（開始時刻と timing は同じ）。同じ内容の通知は繰り返さない。
+      vi.setSystemTime(NOON + 5 * MINUTE);
+      seedJudgment(storage, {
+        eventId: "future",
+        startsAt,
+        updatedAt: NOON + 5 * MINUTE,
+        version: "v2",
+        inboxEventId: 2,
+      });
+      await cycle();
+      await cycle();
+      expect(sql.exec("SELECT status FROM outbox WHERE status = 'sent'").toArray()).toHaveLength(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      // 消した判定の予定には、何も貯まっていない。
+      expect(sql.exec("SELECT count(*) AS n FROM outbox WHERE event_id = 'started'").one()).toEqual(
+        { n: 0 },
+      );
+    });
+  });
+
+  it("承認: 残した判定の提案は承認できる。判定を消した予定の提案は、もとから承認できない（始まっている）", async () => {
+    await start("prune-judgments-approval", OLD);
+    await inAgent("prune-judgments-approval", async (storage) => {
+      const sql = storage.sql;
+      const future = seedProposal(storage, "future", OLD, NOON + HOUR);
+      const started = seedProposal(storage, "started", NOON - DAY, NOON - HOUR);
+      seedJudgment(storage, {
+        eventId: "future",
+        startsAt: NOON + HOUR,
+        updatedAt: OLD,
+        proposalId: future,
+      });
+      seedJudgment(storage, {
+        eventId: "started",
+        startsAt: NOON - HOUR,
+        updatedAt: OLD,
+        proposalId: started,
+      });
+
+      vi.setSystemTime(NOON);
+      // 判定だけが消える（提案は、作ってから 90 日たっていない）。
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 1, approvals: 0 });
+      expect(judgmentIds(storage)).toEqual(["future"]);
+      expect(getActiveJudgment(sql, "future")).toMatchObject({ proposalId: future });
+
+      const inbox = createInboxStep({
+        [APPROVAL_RESPONDED]: (event, context) => {
+          applyResponse(
+            context.storage,
+            event.payload as { proposalId: string; action: "approve" },
+            new Date(),
+          );
+        },
+      });
+      expect(
+        acceptResponse(storage, { proposalId: future, action: "approve", expiresAt: NOON + HOUR }),
+      ).toBe("accepted");
+      await inbox.run(contextFor(storage));
+      expect(getProposal(sql, future)?.status).toBe("approved");
+      expect(prepEvents(storage)).toEqual(["future"]);
+
+      // 判定の行が無くても、承認は提案の行だけで決まる（始まった予定は、期限切れで拒む）。
+      expect(applyResponse(storage, { proposalId: started, action: "approve" }, new Date())).toBe(
+        "expired",
+      );
+      expect(prepEvents(storage)).toEqual(["future"]);
+    });
+  });
+});
+
+describe("マイグレーション 0011", () => {
+  it("一覧の 11 番目に入っている。索引だけを足し、いままでの行はそのまま", async () => {
+    expect(migrations[10]).toBe(m0011);
+    await start("prune-judgments-migrate");
+    await inAgent("prune-judgments-migrate", (storage) => {
+      const sql = storage.sql;
+      // 0010 までの形に戻し、行がある状態で流す。
+      sql.exec("DROP INDEX judgments_updated");
+      seedJudgment(storage, { eventId: "old", startsAt: OLD + HOUR, updatedAt: OLD });
+      seedJudgment(storage, { eventId: "future", startsAt: NOON + HOUR, updatedAt: OLD });
+      seedJudgment(storage, {
+        eventId: "cancelled",
+        startsAt: OLD + HOUR,
+        updatedAt: NOON - DAY,
+        kind: "cancelled",
+      });
+      m0011.up(sql);
+      expect(count(storage, "judgments")).toBe(3);
+      expect(pruneHistory(sql, NOON)).toMatchObject({ judgments: 1 });
+      expect(judgmentIds(storage)).toEqual(["cancelled", "future"]);
     });
   });
 });

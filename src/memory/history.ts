@@ -1,6 +1,6 @@
 import { logEvent } from "../log";
 import { memoryConfig } from "./config";
-import { pruneInboxEvents, prunePrepTasks } from "./prune";
+import { pruneInboxEvents, pruneJudgments, prunePrepTasks } from "./prune";
 
 /**
  * 履歴。新しい表は持たず、いまある行をそのまま履歴として扱う。
@@ -62,6 +62,8 @@ export type PruneCounts = {
   inboxEvents: number;
   /** 登録した準備タスク。 */
   prepTasks: number;
+  /** 判定（有効な行と、取り消しの行）。 */
+  judgments: number;
 };
 
 /**
@@ -75,9 +77,12 @@ export type PruneCounts = {
  * - 受信箱の済んだ行（done・failed）と、登録した準備タスクも、同じ条件で消す（src/memory/prune.ts）。
  *   未処理・処理中の行は消さない。予定の開始時刻を引けない行は、90 日だけで消す。
  *   どちらも提案の開始時刻を見るので、提案より先に消す。
+ * - 判定（judgments）も、同じ条件で消す（最後に書いてから 90 日を過ぎ、予定が始まっている）。
+ *   予定名も案も持たないが、予定 1 件につき 1 行が残り続けるため。
  * - 読むのは、時刻の索引（outbox_created / proposals_created / instruction_changes_at /
- *   inbox_events_closed / prep_tasks_registered）の古い側だけ。消す行が無ければ、何も書かない。
- * - 指示そのもの（instructions）と、判定（judgments。予定名も案も持たない）は消さない。
+ *   inbox_events_closed / prep_tasks_registered / judgments_updated）の古い側だけ。
+ *   消す行が無ければ、何も書かない。
+ * - 指示そのもの（instructions）は消さない。
  */
 export function pruneHistory(
   sql: SqlStorage,
@@ -88,6 +93,7 @@ export function pruneHistory(
   const limit = options.limit ?? memoryConfig.pruneLimit;
   const inboxEvents = pruneInboxEvents(sql, nowMs, before, limit);
   const prepTasks = prunePrepTasks(sql, nowMs, before, limit);
+  const judgments = pruneJudgments(sql, nowMs, before, limit);
   const notifications = sql
     .exec(
       `DELETE FROM outbox WHERE id IN (
@@ -122,8 +128,15 @@ export function pruneHistory(
       limit,
     )
     .toArray().length;
-  const counts = { notifications, approvals, instructionChanges, inboxEvents, prepTasks };
-  if (notifications + approvals + instructionChanges + inboxEvents + prepTasks > 0) {
+  const counts = {
+    notifications,
+    approvals,
+    instructionChanges,
+    inboxEvents,
+    prepTasks,
+    judgments,
+  };
+  if (Object.values(counts).some((count) => count > 0)) {
     logEvent("memory_prune", counts);
   }
   return counts;
