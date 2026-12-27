@@ -440,10 +440,12 @@ describe("1 回に消す件数の上限", () => {
         judgments: 0,
       });
     });
-    // 25 行 × 6 表 × 多めに 6 行 = 900 行/回。96 回で 86,400 行/日（書き込み枠 10 万行の内）。
+    // 表ごとに 25 行、6 表の合計で 60 行まで（ISH-335）。60 行 × 多めに 6 行 = 360 行/回。
+    // 96 回で 34,560 行/日。ほかの書き込みと合わせた計算は test/write-budget.test.ts。
     expect(memoryConfig.pruneLimit).toBe(25);
-    expect(memoryConfig.pruneLimit * 6 * 6).toBeLessThanOrEqual(900);
-    expect(memoryConfig.pruneLimit * 6 * 6 * 96).toBeLessThanOrEqual(100_000);
+    expect(memoryConfig.pruneTotalPerRun).toBe(60);
+    expect(memoryConfig.pruneTotalPerRun * 6).toBeLessThanOrEqual(360);
+    expect(memoryConfig.pruneTotalPerRun * 6 * 96).toBeLessThanOrEqual(34_560);
     // 1 日に消せる行数は、受信箱に入る上限より多い（溜まり続けない）。
     expect(memoryConfig.pruneLimit * 96).toBeGreaterThan(inboxConfig.maxEventsPerRun * 96);
     const lines = logLines(log).filter((line) => line.includes('"event":"memory_prune"'));
@@ -989,9 +991,58 @@ describe("判定（judgments）を 90 日で消す", () => {
     ]);
   });
 
-  it("削除は流入に追いつく。1 回の書き込みは 900 行を超えない", () => {
-    // 6 表（送信箱・提案・指示の書き換えの記録・受信箱・準備タスク・判定）× 上限 × 多めに 6 行。
-    expect(memoryConfig.pruneLimit * 6 * 6).toBeLessThanOrEqual(900);
+  it("6 表の合計は 60 行まで。受信箱 → 準備タスク → 提案 → 送信箱 → 判定の順に使い、後ろの表は残りで消す", async () => {
+    await start("prune-total-order");
+    await inAgent("prune-total-order", (storage) => {
+      // どの表も、表ごとの上限（25 行）より多い 30 行。準備タスク 30 件は、提案 30 件を伴う。
+      for (let index = 0; index < 30; index += 1) {
+        seedInbox(storage, {
+          type: CALENDAR_EVENT_CHANGED,
+          key: `t-${index}`,
+          payload: calendarPayload(`evt-${index}`, OLD + HOUR),
+          createdAt: OLD + index,
+        });
+        seedPrepTask(storage, `t-${index}`, OLD + index, OLD + 2 * HOUR);
+        seedJudgment(storage, {
+          eventId: `t-${index}`,
+          startsAt: OLD + HOUR,
+          updatedAt: OLD + index,
+        });
+      }
+      const none = { notifications: 0, instructionChanges: 0 };
+      // 1 回目: 受信箱 25 + 準備タスク 25 で 50 行。提案は残りの 10 行。判定には回らない。
+      expect(pruneHistory(storage.sql, NOON)).toEqual({
+        ...none,
+        inboxEvents: 25,
+        prepTasks: 25,
+        approvals: 10,
+        judgments: 0,
+      });
+      // 2 回目: 前の表が減ったので、判定に 25 行（表ごとの上限）が回る。
+      expect(pruneHistory(storage.sql, NOON)).toEqual({
+        ...none,
+        inboxEvents: 5,
+        prepTasks: 5,
+        approvals: 20,
+        judgments: 25,
+      });
+      expect(pruneHistory(storage.sql, NOON)).toEqual({
+        ...none,
+        inboxEvents: 0,
+        prepTasks: 0,
+        approvals: 0,
+        judgments: 5,
+      });
+      // 合計の上限を渡すと、その行数まで。
+      seedJudgment(storage, { eventId: "t-x", startsAt: OLD + HOUR, updatedAt: OLD });
+      expect(pruneHistory(storage.sql, NOON, { total: 0 })).toMatchObject({ judgments: 0 });
+      expect(pruneHistory(storage.sql, NOON, { total: 1 })).toMatchObject({ judgments: 1 });
+    });
+  });
+
+  it("削除は流入に追いつく。1 回の書き込みは 360 行を超えない", () => {
+    // 6 表（送信箱・提案・指示の書き換えの記録・受信箱・準備タスク・判定）の合計の上限 × 多めに 6 行（ISH-335）。
+    expect(memoryConfig.pruneTotalPerRun * 6).toBeLessThanOrEqual(360);
     // 判定の行が増えるのは、受信箱の出来事 1 件につき多くて 1 行。受信箱に入る上限より多く消せる。
     expect(memoryConfig.pruneLimit * 96).toBeGreaterThan(inboxConfig.maxEventsPerRun * 96);
   });

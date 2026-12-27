@@ -710,6 +710,18 @@ Linear: ISH-324
 
 - [ ] LLM: 9-2 の `llmToday`（回数 × 見積もり。実測ではない）。OpenRouter の実数は 3 章の `GET /api/v1/key`。
 - [ ] Cloudflare: ダッシュボードで、Workers のリクエスト数、Durable Objects のリクエスト数・実行時間・SQLite の読み書きの行数、Workers AI の Neurons を見る（画面の道筋は未確認）。
+- [ ] SQLite の書き込みの行数（枠は 10 万行/日）を、見積もりと比べる。
+  - 見る場所: ダッシュボードの **Durable Objects** のページ → 名前空間（`AlwaysOnAgent`）→ **Metrics** タブ（[公式の文書](https://developers.cloudflare.com/durable-objects/observability/metrics-and-analytics/)、2026-12-27 に確認）。同じページの上で、アカウント全体の使用量も見られる。**書き込みの行数（rows written）のグラフがこのタブにあるかは未確認**（文書に項目の一覧が無い）。無ければ、アカウントの Billing の使用量を見る（道筋は未確認）。
+  - 巡回 1 回あたりに直す: 24 時間の書き込みの行数 ÷ 96。変化の無い日は 1 回 5 行 + SDK の分（数行〜10 行。未実測）。予定を 1 件足した巡回は +16〜20 行（控え 1・受信箱 8・判定 7〜11）。
+  - 手元の数字と比べる。`rowsChanged` は表の行だけ（索引の行を含まない）なので、画面の行数のほうが多い。画面 ÷ `rowsChanged` が 3 を大きく超えたら、控える。
+
+    ```sh
+    curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/status" | jq '.patrols.writes'
+    ```
+
+  - `runs`（直近 24 時間の巡回の数。並行して走った巡回も 1 本ずつ数える）が 96 を大きく超えていないかを見る。超えていたら、巡回が 30 秒を超えて並行に走っている。見積もりは 96 回が前提で、余裕は上限に張り付いた巡回の 9 本分しか無い。その日の `runs` と `maxPerRun` を控えて、Issue にする。
+  - 最悪値の見積もりは 93,757 行/日（[free-tier.md](free-tier.md) の「書き込みの行数の最悪値」）。1 日 5 万行を超えた日があれば、その日の `patrols.writes` と画面の数字を控えて、Issue にする。
+  - 削除が何行と数えられるか（見積もりは多めに、表の行 + 索引の数 + 1 行。手元の実測は 1 行）は、90 日後に最初の削除が動くまで確かめられない。ログの `"event":"memory_prune"` が出た日の行数を控える。
 - [ ] CPU 時間: Workers Logs の呼び出しのログで、巡回 1 回の CPU 時間を見る。free-tier.md の「CPU 10 ms/回」が未確認のままなので、実測を控える。エラー 1102（CPU 超過）が出ていないか。
 
 ### 9-5. 記録しておくこと
@@ -825,27 +837,27 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/resume
 
 実際に流して確かめたら、本文とここを直す。
 
-| 章   | 未確認の点                                                                                                                                                                         |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 全体 | この手順を通しで流した実績が無い。所要時間は見積もり                                                                                                                               |
-| 1    | Personal mode の実際の画面と、Workspace のアカウントでの制限                                                                                                                       |
-| 1    | Personal mode で、`calendar.events.readonly` を使えるか。スコープの登録（Data Access）が要るか。7 日を過ぎてもリフレッシュトークンが使えるか（公式は「7 日の失効の対象外」と書く） |
-| 1    | `calendar.events.readonly` の区分（sensitive かどうか）と、同意・警告の画面の文言                                                                                                  |
-| 1    | External + In production で審査を出さないとき、リフレッシュトークンが 7 日を超えて使えること（公式は Testing の 7 日だけを明記）。警告の画面を自分で先へ進められるか               |
-| 1    | Desktop app のクライアントで、`http://127.0.0.1:8765`（任意のポート）がそのまま通るか                                                                                              |
-| 1    | PKCE 付きの手順（1-4・1-5）。[google-calendar.md](google-calendar.md) の手順は PKCE 無し。どちらも未実施                                                                           |
-| 1    | リフレッシュトークンが返らないときの直し方（`access_type=offline&prompt=consent`）                                                                                                 |
-| 1    | Calendar API を有効にする画面の道筋                                                                                                                                                |
-| 2    | Android のアプリでトピックを足すボタンの見た目・文言                                                                                                                               |
-| 2    | 試しの通知（`curl -d`）の応答の形                                                                                                                                                  |
-| 2    | 同じ `sequence_id` の通知が、端末で 1 件にまとまるか（README の「通知」）                                                                                                          |
-| 3    | API キーの credit limit を 0 にできるか。キーの再表示の可否。`GET /api/v1/key` の応答の入れ物                                                                                      |
-| 3    | 既定の無料モデルが `data_collection: "deny"` で使えるか（[llm.md](llm.md)）。プライバシーの設定の影響                                                                              |
-| 4    | Worker が無いときの `wrangler secret put` の動き（ソースを読んだ範囲では、空の Worker を作って入れる。実際には流していない）                                                       |
-| 5    | `wrangler deploy` の出力の文言。workers.dev のサブドメインを初めて決めるときの流れ                                                                                                 |
-| 6    | 本番で、起こした直後に巡回が走らないこと（手元の `wrangler dev` では走らなかった）                                                                                                 |
-| 6    | `redact_query_string` が `wrangler tail` の出力にも効くか。Workers Logs で実際に消えているか                                                                                       |
-| 6    | ダッシュボードの Workers Logs の画面の道筋                                                                                                                                         |
-| 7    | 実際のモデルでの例題の結果（まだ 1 度も流していない）。Workers AI のトークンが Read だけで足りるか                                                                                 |
-| 9    | ダッシュボードで使用量を見る画面の道筋。巡回 1 回の CPU 時間（[free-tier.md](free-tier.md)）                                                                                       |
-| 10   | ロールバックで Secrets の値が実際にどう戻るか（ソースを読んだ範囲では、確認が出る。実際には流していない）                                                                          |
+| 章   | 未確認の点                                                                                                                                                                                        |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 全体 | この手順を通しで流した実績が無い。所要時間は見積もり                                                                                                                                              |
+| 1    | Personal mode の実際の画面と、Workspace のアカウントでの制限                                                                                                                                      |
+| 1    | Personal mode で、`calendar.events.readonly` を使えるか。スコープの登録（Data Access）が要るか。7 日を過ぎてもリフレッシュトークンが使えるか（公式は「7 日の失効の対象外」と書く）                |
+| 1    | `calendar.events.readonly` の区分（sensitive かどうか）と、同意・警告の画面の文言                                                                                                                 |
+| 1    | External + In production で審査を出さないとき、リフレッシュトークンが 7 日を超えて使えること（公式は Testing の 7 日だけを明記）。警告の画面を自分で先へ進められるか                              |
+| 1    | Desktop app のクライアントで、`http://127.0.0.1:8765`（任意のポート）がそのまま通るか                                                                                                             |
+| 1    | PKCE 付きの手順（1-4・1-5）。[google-calendar.md](google-calendar.md) の手順は PKCE 無し。どちらも未実施                                                                                          |
+| 1    | リフレッシュトークンが返らないときの直し方（`access_type=offline&prompt=consent`）                                                                                                                |
+| 1    | Calendar API を有効にする画面の道筋                                                                                                                                                               |
+| 2    | Android のアプリでトピックを足すボタンの見た目・文言                                                                                                                                              |
+| 2    | 試しの通知（`curl -d`）の応答の形                                                                                                                                                                 |
+| 2    | 同じ `sequence_id` の通知が、端末で 1 件にまとまるか（README の「通知」）                                                                                                                         |
+| 3    | API キーの credit limit を 0 にできるか。キーの再表示の可否。`GET /api/v1/key` の応答の入れ物                                                                                                     |
+| 3    | 既定の無料モデルが `data_collection: "deny"` で使えるか（[llm.md](llm.md)）。プライバシーの設定の影響                                                                                             |
+| 4    | Worker が無いときの `wrangler secret put` の動き（ソースを読んだ範囲では、空の Worker を作って入れる。実際には流していない）                                                                      |
+| 5    | `wrangler deploy` の出力の文言。workers.dev のサブドメインを初めて決めるときの流れ                                                                                                                |
+| 6    | 本番で、起こした直後に巡回が走らないこと（手元の `wrangler dev` では走らなかった）                                                                                                                |
+| 6    | `redact_query_string` が `wrangler tail` の出力にも効くか。Workers Logs で実際に消えているか                                                                                                      |
+| 6    | ダッシュボードの Workers Logs の画面の道筋                                                                                                                                                        |
+| 7    | 実際のモデルでの例題の結果（まだ 1 度も流していない）。Workers AI のトークンが Read だけで足りるか                                                                                                |
+| 9    | ダッシュボードで使用量を見る画面の道筋（Durable Objects の Metrics タブに、書き込みの行数のグラフがあるか）。本番で削除が何行と数えられるか。巡回 1 回の CPU 時間（[free-tier.md](free-tier.md)） |
+| 10   | ロールバックで Secrets の値が実際にどう戻るか（ソースを読んだ範囲では、確認が出る。実際には流していない）                                                                                         |

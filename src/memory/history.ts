@@ -70,7 +70,10 @@ export type PruneCounts = {
  * 保存期間（90 日）を過ぎた履歴を消す。巡回のたびに呼ぶ。
  *
  * - 消すのは、記録してから 90 日を**過ぎた**行（ちょうど 90 日の行は残す）。古い順に、表ごとに
- *   `limit` 件まで。残りは次の巡回で消す。
+ *   `limit` 件まで、6 つの表を合わせて `total` 件まで。残りは次の巡回で消す。
+ *   合計の上限は、書き込み枠（10 万行/日）に収めるため（src/memory/config.ts の pruneTotalPerRun）。
+ *   受信箱 → 準備タスク → 提案 → 送信箱 → 判定 → 指示の書き換えの記録の順に使い、使い切ったら、
+ *   後ろの表は読まずに次の巡回へ回す。予定名・案を持つ表（受信箱・準備タスク・提案）を先にする。
  * - 通知と提案は、予定がすでに始まっている行だけを消す。始まっていない予定の行は、重複の抑止と
  *   承認に使うので、古くても残す（先読みは最長 31 日なので、ふつうは起きない）。
  *   始まった予定は、通知も承認もされない。消しても動きは変わらない。
@@ -87,47 +90,66 @@ export type PruneCounts = {
 export function pruneHistory(
   sql: SqlStorage,
   nowMs: number,
-  options: { retentionMs?: number; limit?: number } = {},
+  options: { retentionMs?: number; limit?: number; total?: number } = {},
 ): PruneCounts {
   const before = nowMs - (options.retentionMs ?? memoryConfig.retentionMs);
   const limit = options.limit ?? memoryConfig.pruneLimit;
-  const inboxEvents = pruneInboxEvents(sql, nowMs, before, limit);
-  const prepTasks = prunePrepTasks(sql, nowMs, before, limit);
-  const judgments = pruneJudgments(sql, nowMs, before, limit);
-  const notifications = sql
-    .exec(
-      `DELETE FROM outbox WHERE id IN (
-         SELECT id FROM outbox INDEXED BY outbox_created
-         WHERE created_at < ? AND event_starts_at <= ?
-         ORDER BY created_at LIMIT ?)
-       RETURNING id`,
-      before,
-      nowMs,
-      limit,
-    )
-    .toArray().length;
-  const approvals = sql
-    .exec(
-      `DELETE FROM proposals WHERE id IN (
-         SELECT id FROM proposals INDEXED BY proposals_created
-         WHERE created_at < ? AND starts_at <= ?
-         ORDER BY created_at LIMIT ?)
-       RETURNING id`,
-      before,
-      nowMs,
-      limit,
-    )
-    .toArray().length;
-  const instructionChanges = sql
-    .exec(
-      `DELETE FROM instruction_changes WHERE id IN (
-         SELECT id FROM instruction_changes INDEXED BY instruction_changes_at
-         WHERE at < ? ORDER BY at LIMIT ?)
-       RETURNING id`,
-      before,
-      limit,
-    )
-    .toArray().length;
+  let remaining = options.total ?? memoryConfig.pruneTotalPerRun;
+  // 表 1 つを消す。合計の残りが無ければ、読まずに 0 を返す。
+  const take = (prune: (tableLimit: number) => number): number => {
+    const tableLimit = Math.min(limit, remaining);
+    if (tableLimit <= 0) return 0;
+    const deleted = prune(tableLimit);
+    remaining -= deleted;
+    return deleted;
+  };
+  const inboxEvents = take((tableLimit) => pruneInboxEvents(sql, nowMs, before, tableLimit));
+  const prepTasks = take((tableLimit) => prunePrepTasks(sql, nowMs, before, tableLimit));
+  const approvals = take(
+    (tableLimit) =>
+      sql
+        .exec(
+          `DELETE FROM proposals WHERE id IN (
+             SELECT id FROM proposals INDEXED BY proposals_created
+             WHERE created_at < ? AND starts_at <= ?
+             ORDER BY created_at LIMIT ?)
+           RETURNING id`,
+          before,
+          nowMs,
+          tableLimit,
+        )
+        .toArray().length,
+  );
+  const notifications = take(
+    (tableLimit) =>
+      sql
+        .exec(
+          `DELETE FROM outbox WHERE id IN (
+             SELECT id FROM outbox INDEXED BY outbox_created
+             WHERE created_at < ? AND event_starts_at <= ?
+             ORDER BY created_at LIMIT ?)
+           RETURNING id`,
+          before,
+          nowMs,
+          tableLimit,
+        )
+        .toArray().length,
+  );
+  // 判定は予定名も案も持たない。個人の情報を持つ表（上の 4 つ）のあとに、残りで消す。
+  const judgments = take((tableLimit) => pruneJudgments(sql, nowMs, before, tableLimit));
+  const instructionChanges = take(
+    (tableLimit) =>
+      sql
+        .exec(
+          `DELETE FROM instruction_changes WHERE id IN (
+             SELECT id FROM instruction_changes INDEXED BY instruction_changes_at
+             WHERE at < ? ORDER BY at LIMIT ?)
+           RETURNING id`,
+          before,
+          tableLimit,
+        )
+        .toArray().length,
+  );
   const counts = {
     notifications,
     approvals,
