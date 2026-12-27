@@ -76,6 +76,9 @@ export function enqueueEvent(
  * 未処理と、期限が過ぎた「処理中」を、古い順に返す。処理を登録していない種類は返さない。
  * 次の巡回へ回した出来事（defer_until あり）は、回していない出来事のあとに並べる。
  * 回した出来事が件数の上限を埋めて、承認の返答などを塞がないため。
+ * 回した出来事どうしは、試して回した順番（defer_seq）の小さい順 → 古い順。
+ * 試さずに回した出来事（0）が先、最後に試した出来事がいちばん後ろ。
+ * 毎回同じ 1 件が最初に試されて、後ろを塞がないため。
  */
 export function listRunnable(
   sql: SqlStorage,
@@ -91,7 +94,8 @@ export function listRunnable(
  * listRunnable の SQL。引数は、いまの時刻（ミリ秒）、種類（typeCount 個）、件数の上限の順。
  * INDEXED BY で、未処理・処理中だけの索引を必ず使う。指定しないと SQLite は (type, dedupe_key) の
  * 索引を選び、完了・失敗の行まで読む。
- * 並びは索引（0009 で作り直した。回していない出来事 → 回した出来事、それぞれ古い順）と同じなので、並べ替えは起きない。
+ * 並びは索引（0012 で作り直した。回していない出来事 → 回した出来事（試した順番の小さい順）、それぞれ古い順）と同じなので、
+ * 並べ替えは起きない。
  */
 export function runnableQuery(typeCount: number): string {
   const placeholders = Array.from({ length: typeCount }, () => "?").join(", ");
@@ -99,7 +103,7 @@ export function runnableQuery(typeCount: number): string {
           WHERE status IN ('pending', 'processing')
             AND (status = 'pending' OR lease_until <= ?)
             AND type IN (${placeholders})
-          ORDER BY defer_until IS NOT NULL, id
+          ORDER BY defer_until IS NOT NULL, defer_seq, id
           LIMIT ?`;
 }
 
@@ -205,9 +209,23 @@ export function finishEvent(
 }
 
 /**
+ * 回した出来事（defer_until あり）の defer_seq の最大値を返す問い合わせ。1 件も無ければ行を返さない。
+ * 索引 inbox_events_open を後ろから 1 行だけ読む（開いている出来事の数によらない）。
+ * 回していない出来事の defer_seq は 0 なので、見なくてよい。
+ */
+export const MAX_DEFER_SEQ_QUERY = `SELECT defer_seq FROM inbox_events INDEXED BY inbox_events_open
+          WHERE status IN ('pending', 'processing') AND (defer_until IS NOT NULL) = 1
+          ORDER BY defer_seq DESC LIMIT 1`;
+
+const NEXT_DEFER_SEQ = `COALESCE((${MAX_DEFER_SEQ_QUERY}), 0) + 1`;
+
+/**
  * 失敗の回数に数えずに、次の巡回へ回す。取ったときに足した回数を戻し、「未処理」にする。
  * 期限（untilMs）を過ぎていたら、回さずに「失敗」にする。
  * finishEvent と同じく、自分が取った回のまま「処理中」のときだけ書ける。
+ * `tried`（処理を実際に試して回した）なら、defer_seq に「開いている出来事の最大値 + 1」を入れ、
+ * 回した出来事の列のいちばん後ろへ並べ直す。試さずに回したときは、defer_seq を変えない。
+ * 値を取るのと書くのは同じ 1 文なので、並行する巡回が同時に回しても、同じ値にならない。
  */
 export function deferEvent(
   sql: SqlStorage,
@@ -215,6 +233,7 @@ export function deferEvent(
   nowMs: number,
   untilMs: number,
   errorName: string,
+  tried = false,
 ): "deferred" | "expired" | "superseded" {
   if (!(untilMs > nowMs)) {
     return finishEvent(sql, event, "failed", nowMs, "DeferExpired") ? "expired" : "superseded";
@@ -223,11 +242,13 @@ export function deferEvent(
     .exec(
       `UPDATE inbox_events
        SET status = 'pending', attempts = attempts - 1, lease_until = NULL,
-           last_error = ?, defer_until = ?, updated_at = ?
+           last_error = ?, defer_until = ?, defer_seq = CASE WHEN ? THEN ${NEXT_DEFER_SEQ} ELSE defer_seq END,
+           updated_at = ?
        WHERE id = ? AND status = 'processing' AND attempts = ?
        RETURNING id`,
       errorName,
       untilMs,
+      tried ? 1 : 0,
       new Date(nowMs).toISOString(),
       event.id,
       event.attempts,
