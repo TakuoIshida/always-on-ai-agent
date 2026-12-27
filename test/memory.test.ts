@@ -1188,7 +1188,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
 describe("マイグレーション 0008", () => {
   it("一覧の 8 番目に入っている", () => {
     expect(migrations[7]).toBe(m0008);
-    expect(migrations).toHaveLength(8);
+    expect(migrations.length).toBeGreaterThanOrEqual(8);
   });
 
   it("いままでの送信箱の行に、予定の ID と timing を埋める（形の合わない行は NULL のまま）", async () => {

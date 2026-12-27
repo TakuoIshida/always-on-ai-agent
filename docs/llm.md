@@ -115,23 +115,27 @@ EVAL_PROVIDER=openrouter EVAL_OPENROUTER_REASONING=send pnpm eval
 未確認（実接続していない）:
 
 - 思考を切ったときに、応答の `content` が JSON だけになるか。思考の有無で正答率がどう変わるか（`EVAL_THINKING` で比べられる。[evals/calendar-notify/README.md](../evals/calendar-notify/README.md)）。
-- 出力 300 トークンで、実際の応答が切れないか。切れた応答は `invalid_response` になる。
+- 出力 300 トークンで、実際の応答が切れないか。切れた応答（`finish_reason` が `length`）は `truncated` になり、次の提供元に切り替わる。
 - OpenRouter で思考なしの指定（`effort: "none"`）が通るか。`omit` のとき、無料の Gemma が既定で思考するか、応答が JSON だけになるか。
 
 ## 失敗の種類と切り替え
 
-| 失敗の種類         | 起きるとき                                                               | 次の提供元に切り替える |
-| ------------------ | ------------------------------------------------------------------------ | ---------------------- |
-| `rate_limit`       | 429。Workers AI の 3036（1 日の無料枠切れ）・3040（容量不足）            | する                   |
-| `provider_error`   | 5xx、そのほかの HTTP エラー（402・503 など）、例外、200 の本文の `error` | する                   |
-| `timeout`          | `LLM_TIMEOUT_SECONDS` を超えた。提供元が 408 を返した                    | する                   |
-| `not_configured`   | モデル ID が空。OpenRouter のキーが無い（呼び出していない）              | する                   |
-| `invalid_response` | JSON として読めない。検証関数が形の違いを返した。応答の入れ物が違う      | **しない**             |
-| `config`           | `vars` が読めない（どこも呼び出していない）                              | しない                 |
+| 失敗の種類         | 起きるとき                                                                | 次の提供元に切り替える |
+| ------------------ | ------------------------------------------------------------------------- | ---------------------- |
+| `rate_limit`       | 429。Workers AI の 3036（1 日の無料枠切れ）・3040（容量不足）             | する                   |
+| `provider_error`   | 5xx、そのほかの HTTP エラー（402・503 など）、例外、200 の本文の `error`  | する                   |
+| `timeout`          | `LLM_TIMEOUT_SECONDS` を超えた。提供元が 408 を返した                     | する                   |
+| `not_configured`   | モデル ID が空。OpenRouter のキーが無い（呼び出していない）               | する                   |
+| `empty_response`   | 応答の `content`（古い形は `response`）が null・空                        | する                   |
+| `truncated`        | 出力が途中で切れた（`finish_reason` が `length`）。中身が読めても使わない | する                   |
+| `invalid_response` | JSON として読めない。検証関数が形の違いを返した。応答の入れ物が違う       | **しない**             |
+| `config`           | `vars` が読めない（どこも呼び出していない）                               | しない                 |
 
 - `invalid_response` で切り替えない理由: OpenRouter の無料枠は全モデル合計で 50 回/日。巡回は 96 回/日あり、形の崩れた応答のたびに使うと半日で尽きる。上限到達のときに使う枠を残す。次の巡回で試し直す。
 - 同じ提供元への再試行はしない。失敗は次の巡回（15 分後）が拾う。
+- `empty_response`・`truncated` で切り替える理由: 答えそのものが無い。判定は temperature 0 で呼ぶので、同じ提供元を次の巡回で試しても同じになりやすい。出力が毎回切れるモデルでは、判定のたびに OpenRouter の枠を使う（`llm_calls` の `truncated` で分かる）。
 - 全部失敗したら、最後に試した提供元の失敗の種類を返す。
+- **どの提供元も使えなかったか**は `isLlmUnavailable(result)` で分かる。試した提供元がすべて `rate_limit` / `provider_error` / `timeout` / `not_configured` で終わり、うち 1 つ以上が実際に呼んだ失敗（`not_configured` 以外）のとき true。応答が返った提供元が 1 つでもあれば false（入力が原因でありうる）。判定はこれを見て、失敗の回数に数えずに次の巡回へ回す（README の「枠切れ・障害」）。
 
 ## JSON の読み方
 

@@ -66,21 +66,49 @@ function workersAiOptions(options: LlmOptions): Record<string, unknown> {
   };
 }
 
-/** chat completions の形（choices[0].message.content）と、古い形（response）の両方から中身を取り出す。 */
+/**
+ * chat completions の形（choices[0].message.content）と、古い形（response）の両方から中身を取り出す。
+ * - 出力が途中で切れた（`finish_reason` が "length"）: `truncated`。中身が読めそうでも使わない。
+ * - 中身が null・空: `empty_response`。
+ * どちらも、ほかの提供元なら答えが返りうるので、切り替えの対象（src/llm/index.ts）。
+ */
 export function readChatContent(output: unknown): ProviderOutcome {
   if (typeof output !== "object" || output === null) {
     return { ok: false, failure: "invalid_response" };
   }
   const record = output as { choices?: unknown; response?: unknown };
   if (Array.isArray(record.choices)) {
-    const first = record.choices[0] as { message?: { content?: unknown } } | undefined;
-    const content = first?.message?.content;
+    const first = record.choices[0] as
+      | { message?: { content?: unknown }; finish_reason?: unknown }
+      | null
+      | undefined;
+    if (typeof first !== "object" || first === null) {
+      return { ok: false, failure: "invalid_response" };
+    }
+    if (first.finish_reason === "length") {
+      return { ok: false, failure: "truncated" };
+    }
+    const content = first.message?.content;
+    if (isEmpty(content)) {
+      return { ok: false, failure: "empty_response" };
+    }
     return typeof content === "string"
       ? { ok: true, content }
       : { ok: false, failure: "invalid_response" };
   }
-  if (record.response !== undefined && record.response !== null) {
-    return { ok: true, content: record.response };
+  if (record.response === undefined) {
+    return { ok: false, failure: "invalid_response" };
   }
-  return { ok: false, failure: "invalid_response" };
+  if (isEmpty(record.response)) {
+    return { ok: false, failure: "empty_response" };
+  }
+  return { ok: true, content: record.response };
+}
+
+function isEmpty(content: unknown): boolean {
+  return (
+    content === null ||
+    content === undefined ||
+    (typeof content === "string" && content.trim() === "")
+  );
 }

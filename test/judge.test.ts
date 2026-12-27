@@ -830,7 +830,10 @@ describe("受信箱の処理（calendar.event_changed）", () => {
       const fake = fakeGenerate(() => answer);
       const handle = handlerWith(fake);
       const event = enqueue(storage, payload("added", V1));
-      await expect(handle(event, context)).rejects.toMatchObject({ name: "JudgeLlm_timeout" });
+      // 巡回ごとに context は新しい（LLM が使えない印は、次の巡回に残らない）。
+      await expect(handle(event, { ...context })).rejects.toMatchObject({
+        name: "JudgeLlm_timeout",
+      });
       answer = NOTIFY;
 
       await handle({ ...event, attempts: 2 }, context);
@@ -1121,25 +1124,176 @@ describe("受信箱の処理（calendar.event_changed）", () => {
     );
   });
 
-  it("受信箱を通すと、LLM の失敗は 3 回で failed になり、失敗の種類が残る", async () => {
+  it("受信箱を通すと、入力が原因の LLM の失敗は 3 回で failed になり、失敗の種類が残る", async () => {
     await withJudge("inbox", async (storage, context) => {
       const logs = captureLogs();
-      const fake = fakeGenerate(() => "rate_limit");
+      const fake = fakeGenerate(() => ({ answer: "たぶん要る" }));
       const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
       enqueue(storage, payload("added", V1));
 
-      for (let round = 0; round < 4; round += 1) await step.run(context);
+      for (let round = 0; round < 4; round += 1) await step.run({ ...context });
 
       expect(fake.requests).toHaveLength(3);
       expect(
         storage.sql.exec("SELECT status, attempts, last_error FROM inbox_events").toArray(),
-      ).toEqual([{ status: "failed", attempts: 3, last_error: "JudgeLlm_rate_limit" }]);
+      ).toEqual([{ status: "failed", attempts: 3, last_error: "JudgeLlm_invalid_response" }]);
       expect(llmCalls(storage)).toHaveLength(3);
       expect(logs.events("inbox_event").map((entry) => entry.error)).toEqual([
-        "JudgeLlm_rate_limit",
-        "JudgeLlm_rate_limit",
-        "JudgeLlm_rate_limit",
+        "JudgeLlm_invalid_response",
+        "JudgeLlm_invalid_response",
+        "JudgeLlm_invalid_response",
       ]);
+    });
+  });
+});
+
+const inboxRows = (storage: DurableObjectStorage) =>
+  storage.sql
+    .exec<{ status: string; attempts: number; last_error: string | null }>(
+      "SELECT status, attempts, last_error FROM inbox_events ORDER BY id",
+    )
+    .toArray();
+const OTHER = { eventId: "evt-other", title: "架空の面談" };
+
+describe("LLM の枠切れ・障害（ISH-327）", () => {
+  it("枠切れのあいだ、判定待ちは failed にならず、回数も増えない。枠が戻ると判定される", async () => {
+    await withJudge("outage", async (storage, context) => {
+      const logs = captureLogs();
+      let answer: unknown = "rate_limit";
+      const fake = fakeGenerate(() => answer);
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1));
+      enqueue(storage, payload("added", V1, OTHER));
+
+      // 巡回は毎回、新しい context で走る（src/agent.ts）。
+      for (let round = 0; round < 5; round += 1) await step.run({ ...context });
+
+      // 3 回（maxAttempts）を超えて回っても、未処理のまま。
+      expect(inboxRows(storage)).toEqual([
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_rate_limit" },
+        { status: "pending", attempts: 0, last_error: "JudgeLlm_unavailable" },
+      ]);
+      expect(judgmentRows(storage).map((row) => row.status)).toEqual(["cancelled", "cancelled"]);
+      expect(logs.events("inbox").at(-1)).toMatchObject({ deferred: 2, failed: 0, retry: 0 });
+      expect(logs.events("judge").slice(-2)).toEqual([
+        {
+          event: "judge",
+          result: "deferred",
+          reason: "llm_unavailable",
+          called: true,
+          failure: "rate_limit",
+        },
+        { event: "judge", result: "deferred", reason: "llm_unavailable", called: false },
+      ]);
+
+      answer = NOTIFY;
+      await step.run({ ...context });
+
+      expect(inboxRows(storage)).toEqual([
+        { status: "done", attempts: 1, last_error: null },
+        { status: "done", attempts: 1, last_error: null },
+      ]);
+      expect(judgmentRows(storage).map((row) => [row.status, row.decision])).toEqual([
+        ["active", "notify"],
+        ["active", "notify"],
+      ]);
+      expect(proposals(storage)).toHaveLength(2);
+    });
+  });
+
+  it("枠切れが分かったあと、同じ巡回の残りの出来事では LLM を呼ばない", async () => {
+    await withJudge("outage-once", async (storage, context) => {
+      captureLogs();
+      const fake = fakeGenerate(() => "provider_error");
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      for (let index = 0; index < 5; index += 1) {
+        enqueue(storage, payload("added", V1, { eventId: `evt-${index}` }));
+      }
+
+      await step.run({ ...context });
+      expect(fake.requests).toHaveLength(1);
+      expect(llmCalls(storage)).toHaveLength(1);
+
+      // 次の巡回は、1 回だけ試し直す。
+      await step.run({ ...context });
+      expect(fake.requests).toHaveLength(2);
+      expect(inboxRows(storage).map((row) => row.status)).toEqual(Array(5).fill("pending"));
+    });
+  });
+
+  it("枠切れのあいだも、削除は処理する（LLM を呼ばない）", async () => {
+    await withJudge("outage-delete", async (storage, context) => {
+      captureLogs();
+      let answer: unknown = NOTIFY;
+      const fake = fakeGenerate(() => answer);
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1));
+      await step.run({ ...context });
+      answer = "timeout";
+      enqueue(storage, payload("added", V1, OTHER));
+      enqueue(storage, payload("deleted", V1));
+
+      await step.run({ ...context });
+
+      expect(inboxRows(storage).map((row) => row.status)).toEqual(["done", "pending", "done"]);
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toBeUndefined();
+    });
+  });
+
+  it("入力が原因の失敗を数えたあとの枠切れは、数えた回数を保つ", async () => {
+    await withJudge("outage-mixed", async (storage, context) => {
+      captureLogs();
+      let answer: unknown = { answer: "たぶん要る" };
+      const fake = fakeGenerate(() => answer);
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1));
+
+      await step.run({ ...context });
+      await step.run({ ...context });
+      answer = "rate_limit";
+      await step.run({ ...context });
+      await step.run({ ...context });
+      expect(inboxRows(storage)).toEqual([
+        { status: "pending", attempts: 2, last_error: "JudgeLlm_rate_limit" },
+      ]);
+
+      answer = { answer: "たぶん要る" };
+      await step.run({ ...context });
+      expect(inboxRows(storage)).toEqual([
+        { status: "failed", attempts: 3, last_error: "JudgeLlm_invalid_response" },
+      ]);
+    });
+  });
+
+  it("回し続けた出来事は、予定の開始時刻を過ぎたら failed にする（LLM を呼ばない）", async () => {
+    await withJudge("outage-expired", async (storage, context) => {
+      const logs = captureLogs();
+      const fake = fakeGenerate(() => "rate_limit");
+      const step = createInboxStep({ [CALENDAR_EVENT_CHANGED]: handlerWith(fake) });
+      enqueue(storage, payload("added", V1));
+      await step.run({ ...context });
+      expect(
+        storage.sql.exec<{ defer_until: number }>("SELECT defer_until FROM inbox_events").one()
+          .defer_until,
+      ).toBe(Date.parse(DENTIST.start));
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.parse(DENTIST.start) - 1);
+      await step.run({ ...context });
+      expect(inboxRows(storage)).toMatchObject([{ status: "pending", attempts: 0 }]);
+
+      vi.setSystemTime(Date.parse(DENTIST.start));
+      await step.run({ ...context });
+
+      expect(fake.requests).toHaveLength(2);
+      expect(inboxRows(storage)).toEqual([
+        { status: "failed", attempts: 0, last_error: "DeferExpired" },
+      ]);
+      expect(logs.events("inbox_event").at(-1)).toMatchObject({
+        status: "failed",
+        error: "DeferExpired",
+      });
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toBeUndefined();
     });
   });
 });

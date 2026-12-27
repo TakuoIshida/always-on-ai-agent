@@ -24,6 +24,8 @@ export type ClaimResult =
   | { kind: "claimed"; event: InboxEvent }
   /** 上限まで試した出来事。「失敗」にした。 */
   | { kind: "exhausted"; attempts: number }
+  /** 次の巡回へ回し続けて、期限（defer_until）を過ぎた出来事。「失敗」にした。 */
+  | { kind: "expired"; attempts: number }
   /** ほかの巡回が処理中か、すでに終わっている。 */
   | { kind: "taken" };
 
@@ -70,7 +72,11 @@ export function enqueueEvent(
   return { id: existing.id, created: false };
 }
 
-/** 未処理と、期限が過ぎた「処理中」を、古い順に返す。処理を登録していない種類は返さない。 */
+/**
+ * 未処理と、期限が過ぎた「処理中」を、古い順に返す。処理を登録していない種類は返さない。
+ * 次の巡回へ回した出来事（defer_until あり）は、回していない出来事のあとに並べる。
+ * 回した出来事が件数の上限を埋めて、承認の返答などを塞がないため。
+ */
 export function listRunnable(
   sql: SqlStorage,
   types: readonly string[],
@@ -85,6 +91,7 @@ export function listRunnable(
  * listRunnable の SQL。引数は、いまの時刻（ミリ秒）、種類（typeCount 個）、件数の上限の順。
  * INDEXED BY で、未処理・処理中だけの索引を必ず使う。指定しないと SQLite は (type, dedupe_key) の
  * 索引を選び、完了・失敗の行まで読む。
+ * 並びは索引（0009 で作り直した。回していない出来事 → 回した出来事、それぞれ古い順）と同じなので、並べ替えは起きない。
  */
 export function runnableQuery(typeCount: number): string {
   const placeholders = Array.from({ length: typeCount }, () => "?").join(", ");
@@ -92,7 +99,7 @@ export function runnableQuery(typeCount: number): string {
           WHERE status IN ('pending', 'processing')
             AND (status = 'pending' OR lease_until <= ?)
             AND type IN (${placeholders})
-          ORDER BY id
+          ORDER BY defer_until IS NOT NULL, id
           LIMIT ?`;
 }
 
@@ -108,6 +115,23 @@ export function claimEvent(
   maxAttempts: number,
 ): ClaimResult {
   const at = new Date(nowMs).toISOString();
+
+  // 次の巡回へ回し続けて、期限を過ぎた出来事は、処理を呼ばずにここで止める。
+  const expired = sql
+    .exec<{ attempts: number }>(
+      `UPDATE inbox_events
+       SET status = 'failed', lease_until = NULL, last_error = 'DeferExpired', updated_at = ?
+       WHERE id = ? AND defer_until IS NOT NULL AND defer_until <= ?
+         AND (status = 'pending' OR (status = 'processing' AND lease_until <= ?))
+       RETURNING attempts`,
+      at,
+      id,
+      nowMs,
+      nowMs,
+    )
+    .toArray()[0];
+  if (expired) return { kind: "expired", attempts: expired.attempts };
+
   const claimed = sql
     .exec<EventRow>(
       `UPDATE inbox_events
@@ -178,4 +202,36 @@ export function finishEvent(
     )
     .toArray();
   return updated.length === 1;
+}
+
+/**
+ * 失敗の回数に数えずに、次の巡回へ回す。取ったときに足した回数を戻し、「未処理」にする。
+ * 期限（untilMs）を過ぎていたら、回さずに「失敗」にする。
+ * finishEvent と同じく、自分が取った回のまま「処理中」のときだけ書ける。
+ */
+export function deferEvent(
+  sql: SqlStorage,
+  event: Pick<InboxEvent, "id" | "attempts">,
+  nowMs: number,
+  untilMs: number,
+  errorName: string,
+): "deferred" | "expired" | "superseded" {
+  if (!(untilMs > nowMs)) {
+    return finishEvent(sql, event, "failed", nowMs, "DeferExpired") ? "expired" : "superseded";
+  }
+  const updated = sql
+    .exec(
+      `UPDATE inbox_events
+       SET status = 'pending', attempts = attempts - 1, lease_until = NULL,
+           last_error = ?, defer_until = ?, updated_at = ?
+       WHERE id = ? AND status = 'processing' AND attempts = ?
+       RETURNING id`,
+      errorName,
+      untilMs,
+      new Date(nowMs).toISOString(),
+      event.id,
+      event.attempts,
+    )
+    .toArray();
+  return updated.length === 1 ? "deferred" : "superseded";
 }

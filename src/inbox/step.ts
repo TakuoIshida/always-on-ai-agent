@@ -2,7 +2,8 @@ import { logEvent } from "../log";
 import type { PatrolStep } from "../patrol/run";
 import { type InboxConfig, inboxConfig } from "./config";
 import { type InboxHandlers, inboxHandlers } from "./handlers";
-import { claimEvent, finishEvent, listRunnable } from "./store";
+import { InboxDeferError } from "./defer";
+import { claimEvent, deferEvent, finishEvent, listRunnable } from "./store";
 
 /**
  * この isolate でいま処理している出来事の ID。
@@ -40,7 +41,9 @@ export function createInboxStep(
 ): PatrolStep {
   return {
     name: "inbox",
-    async run(context) {
+    async run(patrolContext) {
+      // 処理が書き込む印（llmUnavailable）を、この 1 回の中だけに留める。
+      const context = { ...patrolContext };
       const startedAt = Date.now();
       const sql = context.storage.sql;
       const inFlight = inFlightFor(context.storage);
@@ -52,7 +55,7 @@ export function createInboxStep(
       );
       if (candidates.length === 0) return;
 
-      const counts = { done: 0, retry: 0, failed: 0, skipped: 0 };
+      const counts = { done: 0, retry: 0, deferred: 0, failed: 0, skipped: 0 };
       for (const candidate of candidates) {
         if (Date.now() - startedAt >= config.timeBudgetMs) break;
         const handler = handlers[candidate.type];
@@ -66,14 +69,14 @@ export function createInboxStep(
           counts.skipped += 1;
           continue;
         }
-        if (claim.kind === "exhausted") {
+        if (claim.kind === "exhausted" || claim.kind === "expired") {
           counts.failed += 1;
           logEvent("inbox_event", {
             id: candidate.id,
             type: candidate.type,
             status: "failed",
             attempts: claim.attempts,
-            error: "AttemptsExhausted",
+            error: claim.kind === "exhausted" ? "AttemptsExhausted" : "DeferExpired",
           });
           continue;
         }
@@ -82,12 +85,32 @@ export function createInboxStep(
         const { event } = claim;
         inFlight.add(event.id);
         let errorName: string | null = null;
+        let deferUntilMs: number | null = null;
         try {
           await handler(event, context);
         } catch (error) {
           errorName = safeErrorName(error);
+          if (error instanceof InboxDeferError) deferUntilMs = error.untilMs;
         } finally {
           inFlight.delete(event.id);
+        }
+
+        if (errorName !== null && deferUntilMs !== null) {
+          // 回数に数えずに次の巡回へ回す。期限を過ぎていたら「失敗」。
+          const deferred = deferEvent(sql, event, Date.now(), deferUntilMs, errorName);
+          if (deferred === "deferred") counts.deferred += 1;
+          else if (deferred === "expired") counts.failed += 1;
+          else counts.skipped += 1;
+          logEvent("inbox_event", {
+            id: event.id,
+            type: event.type,
+            status: deferred === "expired" ? "failed" : deferred,
+            attempts: deferred === "deferred" ? event.attempts - 1 : event.attempts,
+            ...(deferred === "superseded"
+              ? {}
+              : { error: deferred === "expired" ? "DeferExpired" : errorName }),
+          });
+          continue;
         }
 
         const status =

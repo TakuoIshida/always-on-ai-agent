@@ -10,6 +10,12 @@ export type PatrolContext = {
   now: Date;
   /** 通知の予約の操作（src/reminder/）。Agent の巡回だけが渡す。無ければ、予約は変えない。 */
   reminders?: ReminderScheduler;
+  /**
+   * この巡回で、LLM がどの提供元も使えないと分かった（枠切れ・障害）。分かった処理が true にする。
+   * 以後の処理は LLM を呼ばずに次の巡回へ回す（無料枠と CPU 時間を使い切らない）。
+   * 受信箱は 1 回の処理ごとに context を写して渡すので、印は次の巡回に残らない。
+   */
+  llmUnavailable?: boolean;
 };
 
 export type PatrolStep = {

@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { generateJson, generateJsonWith } from "../src/llm";
+import { generateJson, generateJsonWith, isLlmUnavailable } from "../src/llm";
 import type { LlmAiBinding, LlmEnv, LlmValidator } from "../src/llm";
 import { readLlmConfig } from "../src/llm/config";
 import { parseJsonStrict } from "../src/llm/json";
@@ -279,6 +279,121 @@ describe("OpenRouter への自動の切り替え（完了条件 2）", () => {
   });
 });
 
+const truncated = (content: string | null) => ({
+  choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "length" }],
+});
+
+describe("中身が無い・出力が切れた応答（ISH-327）", () => {
+  it.each([
+    ["content が null", chat(null), "empty_response"],
+    ["content が空", chat("  "), "empty_response"],
+    ["古い形の response が null", { response: null }, "empty_response"],
+    ["出力が途中で切れた（壊れた JSON）", truncated('{"notify": tr'), "truncated"],
+    ["出力が途中で切れた（読める JSON）", truncated('{"notify":true}'), "truncated"],
+    ["出力が切れて content が null", truncated(null), "truncated"],
+  ])("Workers AI の %s なら OpenRouter に切り替わる", async (_name, output, failure) => {
+    silenceLog();
+    const fetchSpy = mockFetch(() => Response.json(chat('{"notify":false}')));
+    const ai = fakeAi(async () => output);
+
+    const result = await generateJson(makeEnv(ai.AI), { prompt: PROMPT, validate });
+
+    expect(result).toMatchObject({
+      ok: true,
+      value: { notify: false },
+      provider: "openrouter",
+      attempts: [
+        { provider: "workers-ai", failure },
+        { provider: "openrouter", failure: null },
+      ],
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["content が null", chat(null), "empty_response"],
+    ["出力が途中で切れた", truncated('{"notify": tr'), "truncated"],
+  ])("OpenRouter の %s なら Workers AI に切り替わる", async (_name, body, failure) => {
+    silenceLog();
+    mockFetch(() => Response.json(body));
+    const ai = fakeAi(async () => chat('{"notify":true}'));
+
+    const result = await generateJson(makeEnv(ai.AI, { LLM_PROVIDERS: "openrouter,workers-ai" }), {
+      prompt: PROMPT,
+      validate,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      value: { notify: true },
+      provider: "workers-ai",
+      attempts: [
+        { provider: "openrouter", failure },
+        { provider: "workers-ai", failure: null },
+      ],
+    });
+  });
+
+  it('finish_reason が "stop" の応答は、そのまま読む', async () => {
+    silenceLog();
+    const ai = fakeAi(async () => ({
+      choices: [{ message: { content: '{"notify":true}' }, finish_reason: "stop" }],
+    }));
+
+    expect(await generateJson(makeEnv(ai.AI), { prompt: PROMPT, validate })).toMatchObject({
+      ok: true,
+      provider: "workers-ai",
+    });
+  });
+});
+
+const attempts = (...failures: (string | null)[]) => ({
+  ok: failures.at(-1) === null,
+  attempts: failures.map((failure) => ({
+    provider: "workers-ai" as const,
+    model: WORKERS_MODEL,
+    failure: failure as never,
+    durationMs: 1,
+  })),
+});
+
+describe("どの提供元も使えない失敗の見分け（ISH-327）", () => {
+  it.each([
+    [["rate_limit", "rate_limit"], true],
+    [["rate_limit", "provider_error"], true],
+    [["timeout"], true],
+    [["rate_limit", "not_configured"], true],
+    // 応答が返った提供元がある。入力が原因でありうる。
+    [["invalid_response"], false],
+    [["truncated", "rate_limit"], false],
+    [["empty_response", "empty_response"], false],
+    [["rate_limit", "invalid_response"], false],
+    // 待っても直らない。
+    [["not_configured", "not_configured"], false],
+    [[], false],
+    // 成功。
+    [["rate_limit", null], false],
+  ])("%j → %s", (failures, expected) => {
+    expect(isLlmUnavailable(attempts(...failures))).toBe(expected);
+  });
+
+  it("枠切れで両方とも失敗した結果は「使えない」、形の崩れた応答は違う", async () => {
+    silenceLog();
+    mockFetch(() => new Response("{}", { status: 429 }));
+    const down = fakeAi(async () => {
+      throw new Error("3036: daily free allocation used up");
+    });
+    const broken = fakeAi(async () => chat('{"notify":"yes"}'));
+
+    expect(
+      isLlmUnavailable(await generateJson(makeEnv(down.AI), { prompt: PROMPT, validate })),
+    ).toBe(true);
+    expect(
+      isLlmUnavailable(await generateJson(makeEnv(broken.AI), { prompt: PROMPT, validate })),
+    ).toBe(false);
+  });
+});
+
 describe("両方とも失敗したとき（完了条件 3）", () => {
   it("例外を投げず、失敗を返して、ログを 1 行だけ残す。本文とキーは出さない", async () => {
     const log = silenceLog();
@@ -350,7 +465,6 @@ describe("JSON の検証（完了条件 4）", () => {
     ["形の違う JSON（型）", '{"notify":"true"}'],
     ["形の違う JSON（キー）", '{"alert":true}'],
     ["形の違う JSON（配列）", "[true]"],
-    ["空の応答", ""],
   ])("%s は invalid_response で失敗する", async (_name, content) => {
     silenceLog();
     const ai = fakeAi(async () => chat(content));
@@ -365,7 +479,6 @@ describe("JSON の検証（完了条件 4）", () => {
 
   it.each([
     ["choices が空", { choices: [] }],
-    ["content が null", chat(null)],
     ["オブジェクトでない", "text"],
     ["中身が無い", {}],
   ])("応答の入れ物が違う（%s）ときも invalid_response", async (_name, output) => {

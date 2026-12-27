@@ -16,6 +16,8 @@ const FAILURE_KINDS: ReadonlySet<string> = new Set([
   "provider_error",
   "timeout",
   "invalid_response",
+  "empty_response",
+  "truncated",
   "not_configured",
   "config",
 ]);

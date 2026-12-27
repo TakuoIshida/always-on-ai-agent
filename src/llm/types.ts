@@ -7,6 +7,8 @@ export type LlmProviderName = (typeof LLM_PROVIDER_NAMES)[number];
  * - provider_error: 提供元のエラー（5xx、そのほかの HTTP エラー、例外）
  * - timeout: 時間切れ
  * - invalid_response: JSON として読めない、または形が違う
+ * - empty_response: 応答はあるが、中身（content）が null か空
+ * - truncated: 出力が途中で切れた（finish_reason が "length"）
  * - not_configured: キーかモデル ID が無い（呼び出していない）
  * - config: 設定（vars）が読めない（どこも呼び出していない）
  */
@@ -15,6 +17,8 @@ export type LlmFailureKind =
   | "provider_error"
   | "timeout"
   | "invalid_response"
+  | "empty_response"
+  | "truncated"
   | "not_configured"
   | "config";
 

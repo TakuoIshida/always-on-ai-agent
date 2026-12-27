@@ -1,6 +1,7 @@
 import type { CalendarChange, CalendarEventChangedPayload } from "../calendar/types";
+import { InboxDeferError } from "../inbox/defer";
 import type { InboxHandler } from "../inbox/handlers";
-import { generateJson } from "../llm";
+import { generateJson, isLlmUnavailable } from "../llm";
 import type { LlmFailureKind } from "../llm/types";
 import { logEvent } from "../log";
 import { recordLlmCalls } from "../runlog/llm";
@@ -44,7 +45,11 @@ export type JudgeHandlerDeps = {
   now?: () => Date;
 };
 
-/** LLM が失敗した。名前に失敗の種類だけを入れ、本文は持たない（受信箱のログに名前が出る）。 */
+/**
+ * LLM が失敗した（入力が原因でありうる失敗。受信箱が回数に数える）。
+ * 名前に失敗の種類だけを入れ、本文は持たない（受信箱のログに名前が出る）。
+ * どの提供元も使えない失敗（枠切れ・障害）は、同じ形の名前の `InboxDeferError` にする。
+ */
 export class JudgeLlmError extends Error {
   constructor(failure: LlmFailureKind) {
     super();
@@ -91,7 +96,13 @@ function readPayload(value: unknown): CalendarEventChangedPayload | null {
  * - 行に受信箱の出来事の ID を残し、より新しい出来事が書いたあとは、古い出来事は何も変えない。
  *   並行する巡回が同じ予定の別の出来事を進めても、新しいほうが残る。
  *
- * LLM を呼ばない場合: 削除、すでに始まった予定、古い出来事、この出来事で判定を保存済みのやり直し。
+ * LLM を呼ばない場合: 削除、すでに始まった予定、古い出来事、この出来事で判定を保存済みのやり直し、
+ * 同じ巡回で LLM が使えないと分かったあと。
+ *
+ * LLM の失敗:
+ * - どの提供元も使えない（枠切れ・障害。`isLlmUnavailable`）: `InboxDeferError` を投げ、回数に数えずに
+ *   次の巡回へ回す。期限は予定の開始時刻。同じ巡回の残りの出来事では LLM を呼ばない。
+ * - それ以外（形の崩れた応答など）: `JudgeLlmError` を投げ、受信箱のやり直しに任せる（3 回で `failed`）。
  *
  * ログ（`judge`）に出すのは、結果の種類・decision・timing・案の件数・提案の扱いだけ。
  * 予定の ID・予定名・準備タスクの案は出さない（カレンダーの巡回のログと同じ方針）。
@@ -150,6 +161,13 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
       return;
     }
 
+    // この巡回で、LLM が使えないと分かっている。呼ばずに、回数に数えず次の巡回へ回す。
+    // 期限は予定の開始時刻。過ぎたら受信箱が `failed` にする。
+    if (context.llmUnavailable === true) {
+      logEvent("judge", { result: "deferred", reason: "llm_unavailable", called: false });
+      throw new InboxDeferError("JudgeLlm_unavailable", bounds.startMs);
+    }
+
     const instructions = await readInstructions(storage);
     const result = await judgeEvent(
       generateFor(context.env),
@@ -159,6 +177,16 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
     );
     recordLlmCalls(sql, result.attempts, Date.now());
     if (!result.ok) {
+      if (isLlmUnavailable(result)) {
+        context.llmUnavailable = true;
+        logEvent("judge", {
+          result: "deferred",
+          reason: "llm_unavailable",
+          called: true,
+          failure: result.failure,
+        });
+        throw new InboxDeferError(`JudgeLlm_${result.failure}`, bounds.startMs);
+      }
       logEvent("judge", { result: "failed", failure: result.failure });
       throw new JudgeLlmError(result.failure);
     }

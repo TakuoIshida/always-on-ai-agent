@@ -8,7 +8,10 @@ import { handleReminderDue } from "../reminder/handler";
 import { REMINDER_DUE } from "../reminder/types";
 import type { InboxEvent } from "./store";
 
-/** 出来事 1 件の処理。例外を投げると失敗として数え、次の巡回でやり直す。 */
+/**
+ * 出来事 1 件の処理。例外を投げると失敗として数え、次の巡回でやり直す。
+ * `InboxDeferError`（src/inbox/defer.ts）を投げると、回数に数えずに次の巡回へ回す。
+ */
 export type InboxHandler = (event: InboxEvent, context: PatrolContext) => void | Promise<void>;
 
 export type InboxHandlers = Record<string, InboxHandler>;
