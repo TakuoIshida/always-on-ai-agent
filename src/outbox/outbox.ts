@@ -152,6 +152,56 @@ export function withdrawNotification(sql: SqlStorage, id: number, nowMs: number)
   return true;
 }
 
+/**
+ * このキーの通知が、取り下げた行（`expired`・理由 `withdrawn`）か。書き込まない。
+ * 予定が始まって終えた行（`expired`。理由は `withdrawn` でない）・送れた行・失敗の行は false。
+ */
+export function isWithdrawn(sql: SqlStorage, dedupeKey: string): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM outbox
+         WHERE dedupe_key = ? AND status = 'expired' AND last_error IS 'withdrawn'`,
+        dedupeKey,
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
+ * 取り下げた通知を、送信待ちに戻す。戻したら、その行の ID を返す。
+ * 戻すのは、取り下げた行（`expired`・理由 `withdrawn`）で、予定がまだ始まっていないときだけ。
+ * 送れた行・送信中の行・失敗の行・予定が始まって終えた行は変えない（送信済みを送り直す経路にしない）。
+ * 戻してよいか（判定が有効で、版と timing が同じ）は、呼ぶ側が確かめる。
+ * 確かめと書き込みは 1 つの UPDATE。2 回呼んでも、並行に動いても、戻るのは 1 回。
+ * 送るときの決まり（夜間・1 日の上限・開始後は送らない・送り直しの上限）は、ほかの通知と同じ。
+ * `proposalId` を渡すと、ボタンの行き先をその提案にする（渡さなければ、前のまま）。
+ */
+export function restoreWithdrawnNotification(
+  sql: SqlStorage,
+  dedupeKey: string,
+  nowMs: number,
+  proposalId?: string,
+): number | undefined {
+  const row = sql
+    .exec<{ id: number }>(
+      `UPDATE outbox
+       SET status = 'pending', last_error = NULL, updated_at = ?,
+           proposal_id = coalesce(?, proposal_id)
+       WHERE dedupe_key = ? AND status = 'expired' AND last_error IS 'withdrawn'
+         AND event_starts_at > ?
+       RETURNING id`,
+      nowMs,
+      proposalId ?? null,
+      dedupeKey,
+      nowMs,
+    )
+    .toArray()[0];
+  if (!row) return undefined;
+  logEvent("outbox", { id: row.id, status: "pending", restored: true });
+  return row.id;
+}
+
 /** 途中で落ちて「送信中」のまま残った通知を、送信待ちに戻す。上限に達していたら終える。 */
 function releaseStaleClaims(sql: SqlStorage, nowMs: number): void {
   const rows = sql

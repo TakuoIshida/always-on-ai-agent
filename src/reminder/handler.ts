@@ -3,7 +3,11 @@ import type { InboxHandler } from "../inbox/handlers";
 import { getActiveJudgment } from "../judge/store";
 import { logEvent } from "../log";
 import { findNotified } from "../memory/history";
-import { enqueueNotification, relinkNotificationProposal } from "../outbox/outbox";
+import {
+  enqueueNotification,
+  relinkNotificationProposal,
+  restoreWithdrawnNotification,
+} from "../outbox/outbox";
 import { type ReminderPayload, readReminderPayload, reminderOutboxKey } from "./types";
 
 /** 出来事の中身が、決まった形でない。本文は持たない。 */
@@ -40,7 +44,8 @@ export const handleReminderDue: InboxHandler = (event, context) => {
  * 通知 1 件を、確かめてから送信箱に貯める（handleReminderDue の中身）。
  * 突き合わせ（src/reminder/step.ts）も、抑止したあとで前の版の通知が届かずに終わった予定を
  * 貯め直すために、直に呼ぶ。await は無く、何回呼んでも通知は 1 件。
- * 返すのは、この呼び出しで送信箱に行を足したか。
+ * いまの版の行が取り下げ済み（`withdrawn`）なら、行を足さずに送信待ちに戻す（同じ版のまま戻った予定）。
+ * 返すのは、この呼び出しで送信箱に行を足したか・送信待ちに戻したか。
  */
 export function queueReminder(storage: DurableObjectStorage, payload: ReminderPayload): boolean {
   const now = new Date();
@@ -94,10 +99,16 @@ export function queueReminder(storage: DurableObjectStorage, payload: ReminderPa
     },
     now,
   );
+  // いまの版の行が「取り下げ」なら、送信待ちに戻す（消えて、同じ版のまま戻った予定）。
+  // ここまでで、判定が有効で「知らせる」のまま・版と timing が同じ・予定が始まっていない・
+  // 同じ内容の通知がほかに無い、を確かめている。送れた行・失敗の行・始まって終えた行は戻さない。
+  const restored =
+    !created &&
+    restoreWithdrawnNotification(storage.sql, dedupeKey, now.getTime(), proposalId) !== undefined;
   logEvent("reminder", {
-    result: created ? "queued" : "duplicate",
+    result: created ? "queued" : restored ? "restored" : "duplicate",
     timing: payload.timing,
     buttons: proposalId !== undefined,
   });
-  return created;
+  return created || restored;
 }
