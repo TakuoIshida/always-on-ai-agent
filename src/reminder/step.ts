@@ -1,7 +1,12 @@
 import { getActiveJudgment, listActiveNotifyJudgments } from "../judge/store";
 import { logEvent } from "../log";
 import { findNotified } from "../memory/history";
-import { hasNotification, listPendingNotifications, withdrawNotification } from "../outbox/outbox";
+import {
+  hasNotification,
+  isWithdrawn,
+  listPendingNotifications,
+  withdrawNotification,
+} from "../outbox/outbox";
 import type { PatrolStep } from "../patrol/run";
 import { readReminderConfig } from "./config";
 import { dueInboxStep, enqueueDue, hasDueEvent, isDueEventSettled } from "./deliver";
@@ -20,11 +25,16 @@ import {
  * `reminder.due` は処理済みなのに、いまの版の通知の行が無く、同じ内容の通知（送れた・送信中・
  * 送信待ち）も無い状態。版だけが変わって通知を貯めなかった（already_notified）あとで、前の版の通知が
  * 送り直しの上限で `failed` になると、こうなる。受信箱は同じ出来事を二度と入れないので、ここで拾う。
+ * いまの版の行が取り下げ済み（`expired`・理由 `withdrawn`）のときも、同じに拾う。送る前に予定が消えて
+ * 取り下げたあと、同じ版のまま戻った予定。取り下げの理由（消えた・「黙る」・timing の変更）は見分けない。
+ * ここへ来るのは、いまの判定が有効な「知らせる」で、版と timing がその行と同じときだけ。
  * ふだんは、いまの版の行か、同じ内容の通知があるので、索引を 1〜2 回読んで終わる（書かない）。
  */
 function notificationLost(sql: SqlStorage, payload: ReminderPayload): boolean {
   const key = reminderOutboxKey(payload);
-  if (hasNotification(sql, key)) return false;
+  // いまの版の行が「取り下げ」のときも、送る通知が無い（消えて、同じ版のまま戻った予定）。
+  // 送れた行・送信中・送信待ち・失敗の行・予定が始まって終えた行は、いままでどおり数えない。
+  if (hasNotification(sql, key) && !isWithdrawn(sql, key)) return false;
   const subject = { eventId: payload.eventId, startsAt: payload.startsAt, timing: payload.timing };
   return findNotified(sql, subject, key) === undefined;
 }
@@ -131,10 +141,10 @@ export function createReminderStep(options: { limit?: number } = {}): PatrolStep
           enqueueDue(context.storage, payload);
           counts.due += 1;
         } else if (notificationLost(sql, payload) && isDueEventSettled(sql, payload)) {
-          // いまの版で貯め直す。確かめてから貯めるまで await は無いので、並行に動いても 1 件。
-          // 貯めた行が失敗で終われば、いまの版の行が残るので、繰り返さない。
+          // いまの版で貯め直す（取り下げた行は、送信待ちに戻す）。確かめてから貯めるまで await は
+          // 無いので、並行に動いても 1 件。貯めた行が失敗で終われば、いまの版の行が残るので、繰り返さない。
           // 未処理・処理中の `reminder.due` は、貯め直しでない（下の dueInboxStep か、取った側が貯める）。
-          // 数えるのは、実際に行を足したときだけ。
+          // 数えるのは、実際に行を足した・戻したときだけ。
           if (queueReminder(context.storage, payload)) counts.requeued += 1;
         }
       }

@@ -1671,3 +1671,155 @@ describe("1 件だけが毎回 LLM のエラーになる（ISH-332）", () => {
     });
   });
 });
+
+// ISH-333: カレンダーの控えを失うと、判定済みの予定が「追加」として入り直す（世代だけが違うキー）。
+/** 世代を変えて「追加」を入れる（控えを失ったあとの入り直し・消えて戻った予定）。 */
+function enqueueAgain(
+  storage: DurableObjectStorage,
+  body: CalendarEventChangedPayload,
+  generation: number,
+): InboxEvent {
+  const dedupeKey = `${body.eventId}:${body.updated}:${body.change}:g${generation}`;
+  const { id } = enqueueEvent(storage, { type: CALENDAR_EVENT_CHANGED, dedupeKey, payload: body });
+  return { id, type: CALENDAR_EVENT_CHANGED, dedupeKey, payload: body, attempts: 1 };
+}
+
+const judgmentDetail = (storage: DurableObjectStorage) =>
+  storage.sql
+    .exec(
+      `SELECT event_version, status, decision, timing, proposal_id, inbox_event_id, judged_at
+       FROM judgments WHERE event_id = 'evt-dentist'`,
+    )
+    .one();
+
+describe("同じ版の「追加」は判定し直さない（ISH-333）", () => {
+  it("同じ版の有効な判定があれば、LLM を呼ばず、判定・timing・提案を据え置く。枠も使わない", async () => {
+    await withJudge("same-version-kept", async (storage, context) => {
+      const logs = captureLogs();
+      let answer: unknown = { ...NOTIFY, timing: "evening_before" };
+      const fake = fakeGenerate(() => answer);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+      const before = judgmentDetail(storage);
+      expect(before).toMatchObject({ status: "active", timing: "evening_before" });
+
+      // 判定し直せば、LLM は違う timing を答える。
+      answer = NOTIFY;
+      const again = enqueueAgain(storage, payload("added", V1), 1);
+      await handle(again, context);
+
+      expect(fake.requests).toHaveLength(1);
+      expect(llmCalls(storage)).toHaveLength(1);
+      // 変わるのは、行に残す出来事の ID だけ。
+      expect(judgmentDetail(storage)).toEqual({ ...before, inbox_event_id: again.id });
+      expect(proposals(storage).map((row) => [row.event_version, row.status])).toEqual([
+        [V1, "pending"],
+      ]);
+      expect(logs.events("judge").at(-1)).toEqual({
+        event: "judge",
+        result: "skipped",
+        reason: "same_version",
+      });
+
+      // やり直し（受信箱に結果を書く前に落ちた）でも、同じ。
+      await handle(again, context);
+      expect(fake.requests).toHaveLength(1);
+      expect(judgmentDetail(storage)).toEqual({ ...before, inbox_event_id: again.id });
+      expect(logs.events("judge").at(-1)).toMatchObject({ reason: "already_judged" });
+    });
+  });
+
+  it("「黙る」の判定も据え置く。LLM が使えない巡回でも、次へ回さずに終える", async () => {
+    await withJudge("same-version-silent", async (storage, context) => {
+      captureLogs();
+      const fake = fakeGenerate(() => SILENT);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+
+      await handle(enqueueAgain(storage, payload("added", V1), 1), {
+        ...context,
+        llmUnavailable: true,
+      });
+
+      expect(fake.requests).toHaveLength(1);
+      expect(judgmentRows(storage)).toEqual([
+        { event_id: "evt-dentist", event_version: V1, status: "active", decision: "silent" },
+      ]);
+    });
+  });
+
+  it("「変更」で判定した版が「追加」で入り直しても、据え置く", async () => {
+    await withJudge("same-version-after-update", async (storage, context) => {
+      captureLogs();
+      const fake = fakeGenerate(() => NOTIFY);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+      await handle(enqueue(storage, payload("updated", V2, { title: "架空の変更後" })), context);
+
+      await handle(enqueue(storage, payload("added", V2, { title: "架空の変更後" })), context);
+
+      expect(fake.requests).toHaveLength(2);
+      expect(proposals(storage).map((row) => [row.event_version, row.status])).toEqual([
+        [V1, "invalidated"],
+        [V2, "pending"],
+      ]);
+    });
+  });
+
+  it("版が違う「追加」・開始時刻が違う「追加」・同じ版の「変更」は、今までどおり判定し直す", async () => {
+    await withJudge("same-version-not-kept", async (storage, context) => {
+      captureLogs();
+      const fake = fakeGenerate(() => NOTIFY);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+
+      await handle(enqueue(storage, payload("added", V2)), context);
+      expect(fake.requests).toHaveLength(2);
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({ eventVersion: V2 });
+
+      const moved = { start: "2027-01-22T10:00:00+09:00", end: "2027-01-22T10:30:00+09:00" };
+      await handle(enqueueAgain(storage, payload("added", V2, moved), 1), context);
+      expect(fake.requests).toHaveLength(3);
+      expect(getActiveJudgment(storage.sql, "evt-dentist")).toMatchObject({
+        startsAt: Date.parse(moved.start),
+      });
+
+      await handle(enqueue(storage, payload("updated", V2, moved)), context);
+      expect(fake.requests).toHaveLength(4);
+    });
+  });
+
+  it("消えた予定（「削除」で取り消した判定）が同じ版で戻ったら、判定し直す", async () => {
+    await withJudge("same-version-after-delete", async (storage, context) => {
+      captureLogs();
+      const fake = fakeGenerate(() => NOTIFY);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+      await handle(enqueue(storage, payload("deleted", V1)), context);
+      expect(judgmentRows(storage).map((row) => row.status)).toEqual(["cancelled"]);
+
+      await handle(enqueueAgain(storage, payload("added", V1), 1), context);
+
+      expect(fake.requests).toHaveLength(2);
+      expect(judgmentRows(storage).map((row) => row.status)).toEqual(["active"]);
+    });
+  });
+
+  it("据え置いたあとに、順番が前後した古い「削除」が来ても、判定を取り消さない", async () => {
+    await withJudge("same-version-stale-delete", async (storage, context) => {
+      const logs = captureLogs();
+      const fake = fakeGenerate(() => NOTIFY);
+      const handle = handlerWith(fake);
+      await handle(enqueue(storage, payload("added", V1)), context);
+      const deleted = enqueue(storage, payload("deleted", V1));
+      const again = enqueueAgain(storage, payload("added", V1), 1);
+
+      await handle(again, context);
+      await handle(deleted, context);
+
+      expect(logs.events("judge").at(-1)).toMatchObject({ result: "skipped", reason: "stale" });
+      expect(judgmentRows(storage).map((row) => row.status)).toEqual(["active"]);
+      expect(proposals(storage).map((row) => row.status)).toEqual(["pending"]);
+    });
+  });
+});

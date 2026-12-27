@@ -6,7 +6,13 @@ import type { LlmFailureKind } from "../llm/types";
 import { logEvent } from "../log";
 import { recordLlmCalls } from "../runlog/llm";
 import { type JudgeGenerate, judgeEvent } from "./judge";
-import { cancelJudgment, type JudgmentTarget, readJudgmentRow, saveJudgment } from "./store";
+import {
+  cancelJudgment,
+  type JudgmentTarget,
+  keepJudgment,
+  readJudgmentRow,
+  saveJudgment,
+} from "./store";
 import { judgeEventBounds } from "./time";
 
 /** 提案を作る関数（src/approval/proposals.ts の `createProposal` と同じ形）。 */
@@ -97,7 +103,13 @@ function readPayload(value: unknown): CalendarEventChangedPayload | null {
  *   並行する巡回が同じ予定の別の出来事を進めても、新しいほうが残る。
  *
  * LLM を呼ばない場合: 削除、すでに始まった予定、古い出来事、この出来事で判定を保存済みのやり直し、
- * 同じ巡回で LLM が使えないと分かったあと。
+ * 同じ巡回で LLM が使えないと分かったあと、同じ版の有効な判定がある「追加」。
+ *
+ * 同じ版の「追加」（据え置き）: カレンダーの控えを失うと、判定済みの予定が「追加」として入り直す。
+ * 版・開始・終了・終日かどうかが同じ有効な判定があれば、取り消さず、LLM も呼ばない（枠も使わない）。
+ * 判定し直すと LLM が違う timing を答えうる。送信済みの通知と別の内容になり、2 件目が届く。
+ * 「変更」と、版か日時が違う「追加」は、今までどおり判定し直す。消えた予定は「削除」が判定を
+ * 取り消しているので、同じ版で戻っても判定し直す。
  *
  * LLM の失敗:
  * - どの提供元も使えない（枠切れ・障害。`isLlmUnavailable`）: `InboxDeferError` を投げ、回数に数えずに
@@ -140,6 +152,13 @@ export function createCalendarJudgeHandler(deps: JudgeHandlerDeps = {}): InboxHa
     if (before && before.inboxEventId === event.id && before.status === "active") {
       // 前の回が判定を保存したあと、受信箱に結果を書く前に落ちた。
       logEvent("judge", { result: "skipped", reason: "already_judged" });
+      return;
+    }
+
+    // 同じ版の有効な判定がある「追加」は、据え置く（控えを失って入り直した予定）。
+    // やり直しは、上の already_judged で終わる（据え置きが、この出来事の ID を行に残す）。
+    if (payload.change === "added" && keepJudgment(sql, target)) {
+      logEvent("judge", { result: "skipped", reason: "same_version" });
       return;
     }
 
