@@ -636,7 +636,9 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
   });
 
   it("通知の時刻: 1 件につき、出来事 8 + 貯める 6 行。送信は 1 回 4 行（失敗して送り直すときも同じ）", async () => {
+    // 承認済みの提案を持つ予定が 1 件ある（ボタン無しで貯める経路も、同じ行数）。
     await addEvents();
+    await approveOne();
     const { due, sent } = await notifyDue();
     expect(due.steps.reminder).toBe(EVENTS * (ROWS.reminderDue + ROWS.outboxQueue));
     expect(due.steps.outbox).toBe(DAILY_LIMIT * ROWS.outboxAttempt);
@@ -647,6 +649,7 @@ describe("書き込みの行数の実測（Agent の巡回）", () => {
 
   it("予定の変更: 前の版の提案の無効化 1 行、送信待ちの通知の取り下げ 2 行", async () => {
     await addEvents();
+    await approveOne();
     await notifyDue();
     const changed = await changeLast();
 
