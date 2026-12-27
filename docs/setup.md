@@ -44,12 +44,18 @@
 
 - **コマンドはリポジトリのルートで流す。**
 - **1〜5 章は、同じ端末（シェル）のまま進める。** 値をシェルの変数に置いて次の章で使う。端末を閉じたら、変数は消える（入れ直し方は各章に書く）。
+- 対象のシェルは macOS の zsh。bash でも、1 行ずつ流せば動く。
 - 値は `read` で入力し、コマンドの行に直接書かない（シェルの履歴に残さない）。
+- **`read` のある行は、1 行ずつ流す。** 次の行とまとめて貼ると、シェルによっては `read` が次の行を値として飲み込み、そのあと入力した秘密の値がコマンドとして実行されて、画面と履歴に残る。この文書は、`read` の行を 1 行だけのコードブロックに分けてある。プロンプトが出て、値を入れ終えてから、次のブロックへ進む。
 - curl の例は `$BASE_URL`（デプロイ先の URL。5 章で決まる）と `$ADMIN_TOKEN`（4 章で作る）を使う。
 
+  端末を開き直したときは、入れ直す。値はパスワード管理アプリから貼る。
+
   ```sh
-  # 端末を開き直したとき。値はパスワード管理アプリから貼る。
   printf 'BASE_URL: '; read -r BASE_URL
+  ```
+
+  ```sh
   printf 'ADMIN_TOKEN: '; read -rs ADMIN_TOKEN; echo
   ```
 
@@ -70,7 +76,7 @@ Worker は同意の画面を持たない。手元でリフレッシュトーク�
 | External + Testing          | **同意から 7 日で失効**           | 未確認のアプリの警告が出る       | 7 日ごとに 1-4〜1-5 をやり直す。1 週間の試運転（9 章）の途中で切れる          |
 
 - 個人の利用で、巡回するカレンダーの持ち主が自分だけなら、**Personal mode** を選ぶ。公式の記載では、審査が要らず、7 日の失効も警告も無い。
-- Personal mode を選べないとき（画面に出ない・エラーになる）は、External で作り、Audience の画面の「Publish app」で In production にする。警告の画面は、自分のアカウントなら先へ進める（公式: 利用者 100 人未満のアプリは、審査なしで警告の画面を進める）。
+- Personal mode を選べないとき（画面に出ない・エラーになる）は、External で作り、Audience の画面の「Publish app」で In production にする。公式の記載は「未確認のアプリの画面を出したあと、新しい利用者は累計 100 人まで」。自分 1 人なら、この上限には当たらない。警告の画面を自分で先へ進められるかは未確認。
 - Google Workspace の組織のアカウントでは、管理者の設定が要ることがある（公式の記載。中身は未確認）。
 - 未確認: Personal mode の実際の画面。スコープ `calendar.events.readonly` の区分（sensitive かどうか。[スコープの一覧](https://developers.google.com/workspace/calendar/api/auth)に区分の記載を見つけられなかった）。In production で審査を出さないままのとき、リフレッシュトークンが長く使えること（公式は「7 日は Testing」と書くだけで、In production の寿命を明記していない）。
 
@@ -113,11 +119,19 @@ External の場合（[手順の出典](https://developers.google.com/workspace/g
 
 PKCE を付ける（公式: デスクトップ アプリは常に PKCE を使う。[出典](https://developers.google.com/identity/protocols/oauth2/native-app)）。
 
-- [ ] クライアントの値を変数に入れ、同意の URL を作る。
+- [ ] クライアントの値を変数に入れる（1 行ずつ）。
 
   ```sh
   printf 'GOOGLE_CLIENT_ID: '; read -r GOOGLE_CLIENT_ID
+  ```
+
+  ```sh
   printf 'GOOGLE_CLIENT_SECRET: '; read -rs GOOGLE_CLIENT_SECRET; echo
+  ```
+
+- [ ] 同意の URL を作る。
+
+  ```sh
   CODE_VERIFIER=$(openssl rand -hex 32)
   CODE_CHALLENGE=$(printf '%s' "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
   echo "https://accounts.google.com/o/oauth2/v2/auth?client_id=${GOOGLE_CLIENT_ID}&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events.readonly&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256"
@@ -131,10 +145,15 @@ PKCE を付ける（公式: デスクトップ アプリは常に PKCE を使う
 
 ### 1-5. リフレッシュトークンに替える
 
-- [ ] 認可コードは 1 回しか使えず、すぐ切れる。写したら続けて流す。
+- [ ] 認可コードは 1 回しか使えず、すぐ切れる。写したら、まず変数に入れる。
 
   ```sh
   printf 'code: '; read -r CODE
+  ```
+
+- [ ] 続けて、トークンに替える。
+
+  ```sh
   TOKEN_RESPONSE=$(curl -sS https://oauth2.googleapis.com/token \
     -d "code=$CODE" \
     -d grant_type=authorization_code \
@@ -261,7 +280,8 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
 名前は `.dev.vars.example` と同じ 7 つ。`wrangler secret put` は、値を標準入力から受け取れる。入れると、新しい版が作られてすぐデプロイされる（[出典](https://developers.cloudflare.com/workers/configuration/secrets/)）。
 
-- **最初の 1 回は、Worker がまだ無い。** wrangler が「その名前の Worker を新しく作るか」を尋ねたら、作る（この動きは公式文書で未確認）。エラーで進めないときは、先に 5-2 の `pnpm run deploy` を流し、ここへ戻る。Secrets が無いままデプロイしても、何も外へ出ない（管理用の受け口はすべて拒み、Agent は 5-5 まで動かない）。
+- **最初の 1 回は、Worker がまだ無い。** wrangler 4.177.0 のソースを読んだ範囲では、空の Worker を作ってから Secret を入れる。値をパイプで渡すと、作るかの確認は自動で yes になる。パイプ無しなら尋ねられるので、作る。公式文書に記載は無く、実際には流していない。エラーで進めないときは、先に 5-2 の `pnpm run deploy` を流し、ここへ戻る。Secrets が無いままデプロイしても、何も外へ出ない（管理用の受け口はすべて拒み、Agent は 5-4 まで動かない）。
+- **空の標準入力は、空の値のまま登録される**（同じくソースを読んだ範囲）。変数が空のままパイプで渡すと、空の Secret になる。下のとおり、流す前に変数を確かめる。
 
 | 名前                   | 値の出どころ                    | 無いときの動き                             |
 | ---------------------- | ------------------------------- | ------------------------------------------ |
@@ -345,10 +365,10 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
   ```sh
   pnpm check
-  pnpm deploy:dry-run
+  pnpm build
   ```
 
-期待する結果: `pnpm check` は型検査・lint・整形・テストがすべて通る。`pnpm deploy:dry-run` は、binding の一覧のあと `--dry-run: exiting now.` で終わる。
+期待する結果: `pnpm check` は型検査・lint・整形・テストがすべて通る。`pnpm build`（`wrangler deploy --dry-run`。`pnpm deploy:dry-run` も同じ）は、binding の一覧のあと `--dry-run: exiting now.` で終わる。
 
 ### 5-2. 1 回目のデプロイ（URL を知る）
 
@@ -365,6 +385,11 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
   ```sh
   printf 'BASE_URL: '; read -r BASE_URL
+  ```
+
+- [ ] 応答を確かめる。
+
+  ```sh
   curl -sS "$BASE_URL/health"
   ```
 
@@ -390,6 +415,7 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
 デプロイしただけでは、Agent（Durable Object）は動いていない。1 回起こすと、マイグレーションと巡回の予約が行われ、以降は 15 分ごとに自分で起きる。
 
+- **指示（8 章）を持たせるなら、起こす前に 8 章を先に済ませる。** 起こすと、次の巡回（最長 15 分後）で先 7 日分の予定が判定される。済んだ判定は、あとから指示を書いてもやり直さない。`PUT /admin/instructions` は起こす前でも通る（この要求も Agent を起こす。`src/admin/routes.ts`）。起こした直後に書いても、最初の巡回より前なら間に合う。
 - [ ] 起こす。
 
   ```sh
@@ -418,17 +444,20 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
 ### 6-1. ログを流しておく
 
-- [ ] 別の端末で、ログを流したままにする（[出典](https://developers.cloudflare.com/workers/wrangler/commands/workers/)）。
+- [ ] 別の端末で、ログを流したままにする（[出典](https://developers.cloudflare.com/workers/wrangler/commands/workers/)）。6-5 で使うので、**リポジトリの外**のファイルにも取る。
 
   ```sh
-  pnpm exec wrangler tail --format json
+  TAIL_DIR=$(mktemp -d)
+  pnpm exec wrangler tail --format json | tee "$TAIL_DIR/tail.log"
   ```
+
+- ログのファイルをリポジトリの中に置かない（公開リポジトリ。署名付きの URL が入りうる）。6-5 が済んだら消す。
 
 - あとから見るときは、ダッシュボードの Workers & Pages > `always-on-ai-agent` > Logs（Workers Logs。保存は無料枠で 7 日まで）。画面の道筋は未確認。
 
 ### 6-2. マイグレーションが当たったこと
 
-マイグレーションは 9 本（`src/db/migrations/index.ts`）。Agent の起動のたびに、未適用の分だけが流れる。失敗すると起動そのものが失敗する。
+マイグレーションは 10 本（`src/db/migrations/index.ts`）。Agent の起動のたびに、未適用の分だけが流れる。失敗すると起動そのものが失敗する。
 
 - [ ] 5-4 の `POST /admin/wake` が `{"ok":true}` を返している。
 - [ ] 表を読む受け口が、3 つとも 200 を返す。
@@ -441,11 +470,11 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
 期待する結果: `200` が 3 行。`/admin/status` は 0004、`/admin/history` は 0003・0006・0008、`/admin/instructions` は 0008 の表を読む。500 なら当たっていない。
 
-- 適用済みの番号（`schema_migrations`）を直接見る受け口は無い。0009 まで当たったことは、6-3 で巡回の `inbox` が失敗していないことで確かめる。
+- 適用済みの番号（`schema_migrations`）を直接見る受け口は無い。マイグレーションは番号順に流れ、失敗するとそこで起動が止まる。最後の 0010（索引）まで当たったことは、`POST /admin/wake` が成功したことと、6-3 で巡回の `inbox`・`memory` が失敗していないことで確かめる。
 
 ### 6-3. 巡回の記録
 
-- [ ] 最初の巡回を待つ（起こしてから最長 15 分。すぐ 1 回走るかは未確認）。
+- [ ] 最初の巡回を待つ（起こしてから最長 15 分）。起こした直後には走らない（手元の `wrangler dev` で、起こしてから約 4 分のあいだ 0 回。本番では未確認）。
 - [ ] 状態を見る。
 
   ```sh
@@ -499,19 +528,26 @@ OpenRouter は、Workers AI が失敗したときの切り替え先。無料の�
 
 承認の URL は `/approval/<提案の ID>/<操作>?exp=<期限>&sig=<署名>`。`wrangler.jsonc` の `observability.redact_query_string: true` で、要求ごとのログからクエリ文字列を消している。**この設定を外さない。**
 
-- [ ] 6-4 でボタンを押したときの `wrangler tail` の出力に、`sig=` と `exp=` が無いことを見る。
+- [ ] 6-4 でボタンを 3 つとも押したあと、6-1 の端末で `wrangler tail` を Ctrl-C で止める。
+- [ ] 同じ端末で、取ったログを数える（1 行目は承認の要求が写っている数、2 行目は署名が残っている数）。
 
   ```sh
-  # tail を別のファイルに取っていた場合。何も出なければよい。
-  grep -c 'sig=' tail.log
+  grep -c '/approval/' "$TAIL_DIR/tail.log"
+  grep -c 'sig=' "$TAIL_DIR/tail.log"
   ```
 
+  期待する結果: 1 行目が 1 以上、2 行目が `0`（`grep -c` は 0 件のとき終了コード 1 を返す。それで正しい）。1 行目が 0 なら、要求が写っていない。ボタンを押すところからやり直す。
+
 - [ ] ダッシュボードの Workers Logs でも、`/approval/` を含む要求の URL に `?exp=…&sig=…` が付いていないことを見る。
+- [ ] ログを消し、tail を流し直す（続けて見るなら）。
+
+  ```sh
+  rm -r "$TAIL_DIR"
+  ```
 
 期待する結果: どちらにも `sig=` が無い。パス（`/approval/<提案の ID>/approve` など）は残る（提案の ID だけでは何もできない）。
 
 - `redact_query_string` が `wrangler tail` にも効くかは未確認（wrangler の設定の説明は「ログとトレースの要求の URL からクエリ文字列を消す」）。`sig=` が見えたら、試運転を止め（`POST /admin/pause`）、`APPROVAL_SIGNING_KEY` を入れ替えて（10 章）、Issue にする。
-- tail を取ったファイルは、確かめたら消す。リポジトリに置かない。
 
 ## 7. モデルの比較と決定
 
@@ -528,6 +564,9 @@ Linear: ISH-313
 
   ```sh
   printf 'CLOUDFLARE_ACCOUNT_ID: '; read -r CLOUDFLARE_ACCOUNT_ID; export CLOUDFLARE_ACCOUNT_ID
+  ```
+
+  ```sh
   printf 'CLOUDFLARE_API_TOKEN: '; read -rs CLOUDFLARE_API_TOKEN; echo; export CLOUDFLARE_API_TOKEN
   ```
 
@@ -587,6 +626,8 @@ Linear: ISH-313
 ## 8. 指示の登録
 
 自分の指示を 1 つの文章で持たせる。判定のたびに読まれ、予定名より優先される。
+
+最初の判定から効かせるなら、5-4（Agent を起こす）の前に済ませる。あとから書いた指示は、次に判定する予定から効く。
 
 - 500 文字まで（超えると 413 で拒まれ、前の指示のまま）。複数行でよい。
 - 改行とタブのほかの制御文字、幅の無い文字、ZWJ でつないだ絵文字は拒まれる（400）。
@@ -766,13 +807,13 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/resume
 注意:
 
 - 戻るのはコードと設定だけ。**Agent の SQLite の中身と、当たったマイグレーションは戻らない。** 新しい表・列を使う前の版に戻すと、古いコードが新しい形のデータを読む。マイグレーションを足したデプロイの直後は、戻す前に差分を読む。
-- Secrets は版に含まれる（`secret put` のたびに版が増える）。ロールバックで Secrets の値がどう扱われるかは未確認。戻したあと、`pnpm exec wrangler secret list` と 6 章の確認を流す。
+- Secrets は版に含まれる（`secret put` のたびに版が増える）。Secrets を入れ替えたあとの版へ戻すと、wrangler が「secrets have changed since version … was deployed」の確認を出す（wrangler 4.177.0 のソースを読んだ範囲。実際には流していない）。**Secrets の値が古いものに戻りうる前提で、ロールバックのあとに、入れ替えた Secrets を入れ直す**（4-2）。そのあと `pnpm exec wrangler secret list` と 6 章の確認を流す。
 - Durable Object のクラスの登録（`wrangler.jsonc` の `migrations`）を変えた版をまたぐロールバックは、拒まれる（公式）。
 - 直せるなら、戻すより、直した版をデプロイする。
 
 ## 11. GitHub
 
-- CI（`.github/workflows/ci.yml`）: PR と main への push で、job `check` が `pnpm install --frozen-lockfile`・`pnpm check`・`pnpm deploy:dry-run`・`EVAL_DRY_RUN=1 pnpm eval` を流す。Secrets を使わず、デプロイはしない。
+- CI（`.github/workflows/ci.yml`）: PR と main への push で、job `check` が、Install（`pnpm install --frozen-lockfile`）・Typecheck（`pnpm typecheck`）・Lint（`pnpm lint`）・Format check（`pnpm format:check`）・Test（`pnpm test`）・Build（`pnpm build`）・Eval dry-run（`EVAL_DRY_RUN=1 pnpm eval`）の順に流す。手元では `pnpm check && pnpm build` が同じ検査。Secrets を使わず、デプロイはしない。
 - main の ruleset（設定済み。名前は `main: require check`）: 既定のブランチで、status check `check` の成功が必須。迂回できる人はいない。main へ直接 push できないので、変更は PR で入れる。
 - 見る・変える場所: リポジトリの Settings > Rules > Rulesets（[出典](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)）。
 - 足せるもの（[出典](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)）:
@@ -784,27 +825,27 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/resume
 
 実際に流して確かめたら、本文とここを直す。
 
-| 章   | 未確認の点                                                                                                                       |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------- |
-| 全体 | この手順を通しで流した実績が無い。所要時間は見積もり                                                                             |
-| 1    | Personal mode の実際の画面と、Workspace のアカウントでの制限                                                                     |
-| 1    | Personal mode で、スコープの登録（Data Access）が要るか                                                                          |
-| 1    | `calendar.events.readonly` の区分（sensitive かどうか）と、同意・警告の画面の文言                                                |
-| 1    | External + In production で審査を出さないとき、リフレッシュトークンが 7 日を超えて使えること（公式は Testing の 7 日だけを明記） |
-| 1    | Desktop app のクライアントで、`http://127.0.0.1:8765`（任意のポート）がそのまま通るか                                            |
-| 1    | PKCE 付きの手順（1-4・1-5）。[google-calendar.md](google-calendar.md) の手順は PKCE 無し。どちらも未実施                         |
-| 1    | リフレッシュトークンが返らないときの直し方（`access_type=offline&prompt=consent`）                                               |
-| 1    | Calendar API を有効にする画面の道筋                                                                                              |
-| 2    | Android のアプリでトピックを足すボタンの見た目・文言                                                                             |
-| 2    | 試しの通知（`curl -d`）の応答の形                                                                                                |
-| 2    | 同じ `sequence_id` の通知が、端末で 1 件にまとまるか（README の「通知」）                                                        |
-| 3    | API キーの credit limit を 0 にできるか。キーの再表示の可否。`GET /api/v1/key` の応答の入れ物                                    |
-| 3    | 既定の無料モデルが `data_collection: "deny"` で使えるか（[llm.md](llm.md)）。プライバシーの設定の影響                            |
-| 4    | Worker が無いときの `wrangler secret put` の動き（新しく作るかの問い）                                                           |
-| 5    | `wrangler deploy` の出力の文言。workers.dev のサブドメインを初めて決めるときの流れ                                               |
-| 6    | 起こした直後に巡回が 1 回走るか（最長 15 分待つ）                                                                                |
-| 6    | `redact_query_string` が `wrangler tail` の出力にも効くか。Workers Logs で実際に消えているか                                     |
-| 6    | ダッシュボードの Workers Logs の画面の道筋                                                                                       |
-| 7    | 実際のモデルでの例題の結果（まだ 1 度も流していない）。Workers AI のトークンが Read だけで足りるか                               |
-| 9    | ダッシュボードで使用量を見る画面の道筋。巡回 1 回の CPU 時間（[free-tier.md](free-tier.md)）                                     |
-| 10   | ロールバックでの Secrets の扱い                                                                                                  |
+| 章   | 未確認の点                                                                                                                                                                         |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 全体 | この手順を通しで流した実績が無い。所要時間は見積もり                                                                                                                               |
+| 1    | Personal mode の実際の画面と、Workspace のアカウントでの制限                                                                                                                       |
+| 1    | Personal mode で、`calendar.events.readonly` を使えるか。スコープの登録（Data Access）が要るか。7 日を過ぎてもリフレッシュトークンが使えるか（公式は「7 日の失効の対象外」と書く） |
+| 1    | `calendar.events.readonly` の区分（sensitive かどうか）と、同意・警告の画面の文言                                                                                                  |
+| 1    | External + In production で審査を出さないとき、リフレッシュトークンが 7 日を超えて使えること（公式は Testing の 7 日だけを明記）。警告の画面を自分で先へ進められるか               |
+| 1    | Desktop app のクライアントで、`http://127.0.0.1:8765`（任意のポート）がそのまま通るか                                                                                              |
+| 1    | PKCE 付きの手順（1-4・1-5）。[google-calendar.md](google-calendar.md) の手順は PKCE 無し。どちらも未実施                                                                           |
+| 1    | リフレッシュトークンが返らないときの直し方（`access_type=offline&prompt=consent`）                                                                                                 |
+| 1    | Calendar API を有効にする画面の道筋                                                                                                                                                |
+| 2    | Android のアプリでトピックを足すボタンの見た目・文言                                                                                                                               |
+| 2    | 試しの通知（`curl -d`）の応答の形                                                                                                                                                  |
+| 2    | 同じ `sequence_id` の通知が、端末で 1 件にまとまるか（README の「通知」）                                                                                                          |
+| 3    | API キーの credit limit を 0 にできるか。キーの再表示の可否。`GET /api/v1/key` の応答の入れ物                                                                                      |
+| 3    | 既定の無料モデルが `data_collection: "deny"` で使えるか（[llm.md](llm.md)）。プライバシーの設定の影響                                                                              |
+| 4    | Worker が無いときの `wrangler secret put` の動き（ソースを読んだ範囲では、空の Worker を作って入れる。実際には流していない）                                                       |
+| 5    | `wrangler deploy` の出力の文言。workers.dev のサブドメインを初めて決めるときの流れ                                                                                                 |
+| 6    | 本番で、起こした直後に巡回が走らないこと（手元の `wrangler dev` では走らなかった）                                                                                                 |
+| 6    | `redact_query_string` が `wrangler tail` の出力にも効くか。Workers Logs で実際に消えているか                                                                                       |
+| 6    | ダッシュボードの Workers Logs の画面の道筋                                                                                                                                         |
+| 7    | 実際のモデルでの例題の結果（まだ 1 度も流していない）。Workers AI のトークンが Read だけで足りるか                                                                                 |
+| 9    | ダッシュボードで使用量を見る画面の道筋。巡回 1 回の CPU 時間（[free-tier.md](free-tier.md)）                                                                                       |
+| 10   | ロールバックで Secrets の値が実際にどう戻るか（ソースを読んだ範囲では、確認が出る。実際には流していない）                                                                          |
