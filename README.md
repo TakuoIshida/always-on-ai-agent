@@ -4,6 +4,8 @@ Always-on, proactive AI agent for Android, running on free-tier open LLMs
 
 Cloudflare Agents SDK の Agent 1 個（Durable Object）が常駐し、15 分ごとに巡回する。費用は Workers Free プランの無料枠だけ（[docs/free-tier.md](docs/free-tier.md)）。
 
+アカウントの用意から 1 週間の試運転までの、人の作業の手順は [docs/setup.md](docs/setup.md)。
+
 ## 構成
 
 ```
