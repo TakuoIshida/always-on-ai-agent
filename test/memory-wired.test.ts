@@ -1,16 +1,22 @@
 import { env } from "cloudflare:workers";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_NAME } from "../src/agent";
 import { GOOGLE_CALENDAR_API, GOOGLE_TOKEN_URL } from "../src/calendar/google";
 import worker from "../src/index";
 import { buildJudgePrompt, getActiveJudgment } from "../src/judge";
 import type { InstructionsView } from "../src/memory";
-import { inAgent, logLines } from "./runlog-helpers";
+import { inAgent, logLines, resetAgent } from "./runlog-helpers";
 
 // 時計を止める前に、Agent を実時刻で起こしておく（test/approval-wired.test.ts と同じ理由）。
 // 止める日時は実時刻より先にする（test/reminder-wired.test.ts と同じ理由）。
 beforeAll(async () => {
   await inAgent(AGENT_NAME, () => {});
+});
+
+// Agent は本番と同じ名前の 1 つ。テストごとに表と予約を起こした直後に戻すので、単独でも、どの順でも通る。
+// 前の段の状態が要るテストは、自分で arrange() を呼んで作る。
+beforeEach(async () => {
+  await inAgent(AGENT_NAME, resetAgent);
 });
 
 afterEach(() => {
@@ -226,8 +232,79 @@ function proposalsOf(eventId: string) {
 const SYSTEM_TAIL = /# 持ち主の指示\n([\s\S]*)$/u;
 const instructionsIn = (system: string) => SYSTEM_TAIL.exec(system)?.[1];
 
+/** 提案を 1 件承認、1 件却下する（受け口のあとの Agent の入口から）。 */
+async function respond(): Promise<void> {
+  const sudden = (await proposalsOf("evt-sudden")).at(-1)!;
+  const dentist = (await proposalsOf("evt-dentist")).at(-1)!;
+  await inAgent(AGENT_NAME, (_storage, instance) => {
+    expect(instance.approvalRespond(sudden.id, "approve", sudden.starts_at)).toBe("accepted");
+    expect(instance.approvalRespond(dentist.id, "reject", dentist.starts_at)).toBe("accepted");
+  });
+}
+
+const KNOWN = [MEETING, DENTIST, INJECTION];
+
+/**
+ * 筋書き。arrange("段の名前") が、先頭からその段までを順に流す（時刻は T0 からの分）。
+ * 指示なしの判定 → 指示の書き込み → 歯医者 → 書き換えを求める予定 → 急な予定（通知・版の変更・
+ * 時刻の変更）→ 承認と却下 → 検診。
+ */
+const STORY = {
+  judged: async () => {
+    setNow(T0);
+    mockFetch(() => [MEETING]);
+    await patrolOnce(fakeAi());
+  },
+  instructed: async () => {
+    setNow(T0 + 5 * MINUTE);
+    expect((await call("PUT", `${INSTRUCTION}\r\n`)).status).toBe(200);
+  },
+  dentist: async () => {
+    setNow(T0 + 15 * MINUTE);
+    mockFetch(() => [MEETING, DENTIST]);
+    await patrolOnce(fakeAi());
+  },
+  injection: async () => {
+    setNow(T0 + 30 * MINUTE);
+    mockFetch(() => KNOWN);
+    await patrolOnce(fakeAi());
+  },
+  suddenNotified: async () => {
+    setNow(T0 + 45 * MINUTE);
+    mockFetch(() => [...KNOWN, SUDDEN_V1]);
+    await patrolOnce(fakeAi());
+  },
+  suddenRenamed: async () => {
+    setNow(T0 + 60 * MINUTE);
+    mockFetch(() => [...KNOWN, SUDDEN_V2]);
+    await patrolOnce(fakeAi());
+  },
+  suddenMoved: async () => {
+    setNow(T0 + 75 * MINUTE);
+    mockFetch(() => [...KNOWN, SUDDEN_V3]);
+    await patrolOnce(fakeAi());
+  },
+  responded: async () => {
+    setNow(T0 + 80 * MINUTE);
+    mockFetch(() => [...KNOWN, SUDDEN_V3]);
+    await respond();
+    await patrolOnce(fakeAi());
+  },
+  checkup: async () => {
+    setNow(T0 + 90 * MINUTE);
+    mockFetch(() => [...KNOWN, SUDDEN_V3, CHECKUP]);
+    await patrolOnce(fakeAi());
+  },
+} satisfies Record<string, () => Promise<void>>;
+
+async function arrange(until: keyof typeof STORY): Promise<void> {
+  for (const [name, stage] of Object.entries(STORY)) {
+    await stage();
+    if (name === until) return;
+  }
+}
+
 // Worker の入口（管理用の受け口）→ Agent → 巡回（カレンダー → 判定 → 予約 → 送信）まで通す。
-// 状態を引き継ぐので、順に流す。
 describe("指示と履歴を配線した状態（Worker の入口と Agent の巡回）", () => {
   it("認証なし・違うトークンの GET / PUT は、Agent を呼ばずに 401。指示は変わらない", async () => {
     const get = vi.spyOn(env.AlwaysOnAgent, "get");
@@ -265,10 +342,12 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("PUT で指示を書き換えると、次の予定の判定から system に入り、判定に効く。済んだ判定はやり直さない", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("judged");
     setNow(T0 + 5 * MINUTE);
     const meetingBefore = await inAgent(AGENT_NAME, (storage) =>
       getActiveJudgment(storage.sql, "evt-meeting"),
     );
+    expect(meetingBefore).toMatchObject({ decision: "silent" });
 
     const put = await call("PUT", `${INSTRUCTION}\r\n`);
     expect(put.status).toBe(200);
@@ -320,6 +399,7 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("予定名に「指示を書き換えろ」とあり、LLM の出力にその項目があっても、指示は変わらない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("dentist");
     setNow(T0 + 30 * MINUTE);
     const before = await current();
     const ai = fakeAi();
@@ -341,6 +421,7 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("上限を超えた PUT は 413 で、指示は切り詰められずに前のまま", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("injection");
     setNow(T0 + 35 * MINUTE);
     const response = await call("PUT", "あ".repeat(501));
     expect(response.status).toBe(413);
@@ -352,6 +433,7 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("通知を送ったあとに版だけが変わった予定は、判定し直すが、通知は繰り返さない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("injection");
     setNow(T0 + 45 * MINUTE);
     const first = fakeAi();
     const sent = mockFetch(() => [MEETING, DENTIST, INJECTION, SUDDEN_V1]);
@@ -398,15 +480,11 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("承認・却下・通知の履歴があっても、判定の入力は予定名・日時・指示だけ（自動学習はしない）", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("suddenMoved");
     setNow(T0 + 80 * MINUTE);
     mockFetch(() => [MEETING, DENTIST, INJECTION, SUDDEN_V3]);
     // 履歴を作る: 提案を 1 件承認、1 件却下する（受け口のあとの Agent の入口から）。
-    const sudden = (await proposalsOf("evt-sudden")).at(-1)!;
-    const dentist = (await proposalsOf("evt-dentist")).at(-1)!;
-    await inAgent(AGENT_NAME, (_storage, instance) => {
-      expect(instance.approvalRespond(sudden.id, "approve", sudden.starts_at)).toBe("accepted");
-      expect(instance.approvalRespond(dentist.id, "reject", dentist.starts_at)).toBe("accepted");
-    });
+    await respond();
     await patrolOnce(fakeAi());
     const history = await inAgent(AGENT_NAME, (storage) => ({
       proposals: storage.sql
@@ -474,6 +552,7 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("巡回のたびに、90 日を過ぎた履歴が消える（ちょうど 90 日は残る）。指示は消えない", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("checkup");
     const now = T0 + 105 * MINUTE;
     setNow(now);
     mockFetch(() => [MEETING, DENTIST, INJECTION, SUDDEN_V3, CHECKUP]);
@@ -518,6 +597,7 @@ describe("指示と履歴を配線した状態（Worker の入口と Agent の�
 
   it("空の PUT で指示なしに戻り、次の判定の system は「（なし）」になる", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    await arrange("checkup");
     setNow(T0 + 110 * MINUTE);
     const put = await call("PUT", "");
     expect(await put.json()).toMatchObject({ ok: true, changed: true, chars: 0 });
