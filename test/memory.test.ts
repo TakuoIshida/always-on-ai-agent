@@ -1054,6 +1054,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 1,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       });
       expect(keys(storage, "outbox")).toEqual(["exact", "recent"]);
       expect(keys(storage, "proposals")).toEqual(["exact", "recent"]);
@@ -1071,6 +1072,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 1,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       });
       expect(keys(storage, "outbox")).toEqual(["recent"]);
     });
@@ -1090,10 +1092,11 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 0,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       });
       expect(count().written).toBe(0);
-      // 実測 13 行（表の大きさによらない）。
-      expect(count().read).toBeLessThanOrEqual(13);
+      // 実測 17 行（表の大きさによらない）。
+      expect(count().read).toBeLessThanOrEqual(17);
     });
   });
 
@@ -1120,7 +1123,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         approvals: 0,
       });
     });
-    expect(memoryConfig.pruneLimit).toBe(30);
+    expect(memoryConfig.pruneLimit).toBe(25);
     const lines = logLines(log).filter((line) => line.includes('"event":"memory_prune"'));
     expect(lines.map((line) => JSON.parse(line))).toEqual([
       {
@@ -1130,6 +1133,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 0,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       },
       {
         event: "memory_prune",
@@ -1138,6 +1142,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 0,
         inboxEvents: 0,
         prepTasks: 0,
+        judgments: 0,
       },
     ]);
   });
@@ -1164,7 +1169,7 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
     });
   });
 
-  it("判定・指示・未処理の受信箱は消さない。準備タスクと受信箱の済んだ行は、同じ条件で消す", async () => {
+  it("指示・未処理の受信箱は消さない。判定・準備タスク・受信箱の済んだ行は、同じ条件で消す", async () => {
     await start("memory-prune-scope");
     await inAgent("memory-prune-scope", (storage) => {
       const sql = storage.sql;
@@ -1187,8 +1192,9 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
       vi.setSystemTime(NOON);
       const before = (table: string) =>
         sql.exec<{ n: number }>(`SELECT count(*) AS n FROM ${table}`).one().n;
-      const counts = Object.fromEntries(["judgments", "instructions"].map((t) => [t, before(t)]));
+      const counts = Object.fromEntries(["instructions"].map((t) => [t, before(t)]));
       expect(before("prep_tasks")).toBe(1);
+      expect(before("judgments")).toBe(1);
 
       expect(pruneHistory(sql, NOON)).toEqual({
         notifications: 1,
@@ -1196,15 +1202,16 @@ describe("90 日を過ぎた履歴を消す（pruneHistory）", () => {
         instructionChanges: 0,
         inboxEvents: 1,
         prepTasks: 1,
+        judgments: 1,
       });
 
       for (const [table, n] of Object.entries(counts))
         expect([table, before(table)]).toEqual([table, n]);
       expect(before("prep_tasks")).toBe(0);
+      expect(before("judgments")).toBe(0);
       expect(sql.exec("SELECT dedupe_key AS k FROM inbox_events").toArray()).toEqual([
         { k: "pending" },
       ]);
-      // 提案が消えても、残った判定と通知の処理は壊れない（ボタン無しで扱う）。
       expect(getProposal(sql, proposalId)).toBeUndefined();
     });
   });
@@ -1351,7 +1358,7 @@ describe("無料枠（書き込みの行数）", () => {
       expect(lookup).toEqual({ read: 1, written: 0 });
       // 通知 2 件と提案 1 件の削除。SQLite が数えるのは 1 件 1 行（README では索引の分を多めに見る）。
       expect(prune.written).toBe(3);
-      expect(pruneNothing).toEqual({ read: 13, written: 0 });
+      expect(pruneNothing).toEqual({ read: 17, written: 0 });
     });
   });
 });

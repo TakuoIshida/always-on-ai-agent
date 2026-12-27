@@ -93,7 +93,7 @@ export function listRunnable(
  * listRunnable の SQL。引数は、いまの時刻（ミリ秒）、種類（typeCount 個）、件数の上限の順。
  * INDEXED BY で、未処理・処理中だけの索引を必ず使う。指定しないと SQLite は (type, dedupe_key) の
  * 索引を選び、完了・失敗の行まで読む。
- * 並びは索引（0011 で作り直した。回していない出来事 → 回した出来事（試した回数の少ない順）、それぞれ古い順）と同じなので、
+ * 並びは索引（0012 で作り直した。回していない出来事 → 回した出来事（試した回数の少ない順）、それぞれ古い順）と同じなので、
  * 並べ替えは起きない。
  */
 export function runnableQuery(typeCount: number): string {

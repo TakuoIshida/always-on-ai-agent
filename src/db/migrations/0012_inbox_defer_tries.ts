@@ -9,8 +9,8 @@ import type { Migration } from "../migrate";
  *   未処理・処理中だけの索引のままなので、作り直しで読む行は開いている出来事の分だけ。
  */
 export const migration: Migration = {
-  id: 11,
-  name: "0011_inbox_defer_tries",
+  id: 12,
+  name: "0012_inbox_defer_tries",
   up(sql) {
     sql.exec("ALTER TABLE inbox_events ADD COLUMN defer_tries INTEGER NOT NULL DEFAULT 0");
     sql.exec("DROP INDEX inbox_events_open");

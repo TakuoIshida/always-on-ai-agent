@@ -4,15 +4,16 @@ import { judgeEventBounds } from "../judge/time";
 import { REMINDER_DUE, readReminderPayload } from "../reminder/types";
 
 /**
- * 受信箱の済んだ行と、登録した準備タスクを、保存期間（90 日）で消す。pruneHistory（history.ts）から呼ぶ。
- * どちらも予定名か準備タスクの案を持つ（受信箱の payload・prep_tasks.items）。
+ * 受信箱の済んだ行・登録した準備タスク・判定を、保存期間（90 日）で消す。pruneHistory（history.ts）から呼ぶ。
+ * 受信箱と準備タスクは、予定名か準備タスクの案を持つ（受信箱の payload・prep_tasks.items）。
+ * 判定は予定名も案も持たないが、予定 1 件につき 1 行が残り続けるので消す。
  * 条件は送信箱・提案と同じ: 記録してから 90 日を過ぎ、予定がすでに始まっている行だけ。
  *
  * 消しても、通知は繰り返さない:
  * - 同じ出来事がもう一度入るのは、始まった予定だけ（消すのが、始まった予定の行だけなので）。
  *   判定は始まった予定に LLM を呼ばず、通知の処理は始まった予定に何も貯めない。
  * - 受信箱の ID は AUTOINCREMENT で、消しても使い回さない。判定の行が持つ「最後に書いた出来事の ID」
- *   との大小は、消したあとも崩れない。
+ *   との大小は、消したあとも崩れない（判定の行を消したときの扱いは、pruneJudgments）。
  * - 承認の返答は、提案の状態（返答済み・無し）で 2 回目を拒む。受信箱の行に頼らない。
  */
 
@@ -117,6 +118,42 @@ export function prunePrepTasks(
              SELECT 1 FROM proposals AS p WHERE p.id = t.proposal_id AND p.starts_at > ?)
          ORDER BY t.registered_at LIMIT ?)
        RETURNING id`,
+      beforeMs,
+      nowMs,
+      limit,
+    )
+    .toArray().length;
+}
+
+/**
+ * 判定（judgments）を消す。最後に書いてから 90 日を過ぎ、予定が始まっている行を、古い順に `limit` 件まで。
+ * 有効な行も、取り消しの行（予定が消えた・変わった）も、条件は同じ。開始時刻（starts_at）は
+ * どの行にもある（NOT NULL）。
+ *
+ * 消しても、動きは変わらない:
+ * - 通知の突き合わせ（reminder）は、まだ始まっていない「知らせる」の判定だけを読む。消すのは始まった予定だけ。
+ * - 同じ通知を繰り返さない仕組みは、送信箱の行（dedupe_key・outbox_subject）で、判定の行に頼らない。
+ * - 承認は、提案の行だけを見る。判定の行は読まない。
+ * - 古い出来事の見分け（inbox_event_id の大小）: 消した行より古い出来事は、90 日より前に入った出来事。
+ *   受信箱の出来事は、3 回の失敗か、予定の開始（回し続ける期限）で閉じるので、未処理のまま残らない。
+ *   残っていても、先読みは最長 31 日なので、その版の予定はもう始まっている。判定は、始まった予定に
+ *   LLM を呼ばず、有効な判定も提案も作らない（取り消しの行を 1 つ書き直すだけ）。
+ * - 判定の処理が LLM を待つあいだの行は、待つ前に書き直している（updated_at がいま）ので、消えない。
+ * - 消したあとで同じ予定がもう一度入る（先へ動かした・控えを失った）ときは、初めての予定と同じに扱う。
+ */
+export function pruneJudgments(
+  sql: SqlStorage,
+  nowMs: number,
+  beforeMs: number,
+  limit: number,
+): number {
+  return sql
+    .exec(
+      `DELETE FROM judgments WHERE event_id IN (
+         SELECT event_id FROM judgments INDEXED BY judgments_updated
+         WHERE updated_at < ? AND starts_at <= ?
+         ORDER BY updated_at LIMIT ?)
+       RETURNING event_id`,
       beforeMs,
       nowMs,
       limit,

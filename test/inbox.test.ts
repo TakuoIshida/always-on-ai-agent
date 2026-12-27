@@ -4,7 +4,7 @@ import { getAgentByName } from "agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AlwaysOnAgent } from "../src/agent";
 import { migration as m0009 } from "../src/db/migrations/0009_inbox_defer";
-import { migration as m0011 } from "../src/db/migrations/0011_inbox_defer_tries";
+import { migration as m0012 } from "../src/db/migrations/0012_inbox_defer_tries";
 import { migrations } from "../src/db/migrations";
 import { type InboxConfig, inboxConfig } from "../src/inbox/config";
 import { type InboxHandlers, inboxHandlers } from "../src/inbox/handlers";
@@ -846,8 +846,8 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
         .one().sql;
       expect(index).toContain("defer_until IS NOT NULL");
 
-      // いまの問い合わせは 0011 の列と索引を使うので、0011 も当ててから読む。
-      m0011.up(sql);
+      // いまの問い合わせは 0012 の列と索引を使うので、0012 も当ててから読む。
+      m0012.up(sql);
 
       // 作り直した索引で、開いている行だけを古い順に読める（完了・失敗は読まない）。
       const cursor = sql.exec<{ id: number }>(runnableQuery(1), now, "test.note", 20);
@@ -867,13 +867,13 @@ describe("マイグレーション 0009（行が入った DB に当てる）", (
   });
 });
 
-describe("マイグレーション 0011（行が入った DB に当てる）", () => {
-  it("0011 は 11 番目。回した行・回していない行を残したまま、列と索引を足す", async () => {
-    expect(migrations[10]).toBe(m0011);
-    expect(m0011.id).toBe(11);
-    await withInbox("migration-0011", ({ storage }) => {
+describe("マイグレーション 0012（行が入った DB に当てる）", () => {
+  it("0012 は 12 番目。回した行・回していない行を残したまま、列と索引を足す", async () => {
+    expect(migrations[11]).toBe(m0012);
+    expect(m0012.id).toBe(12);
+    await withInbox("migration-0012", ({ storage }) => {
       const sql = storage.sql;
-      // 0010 までの形に戻す（0009 が作った索引と、defer_tries の無い表）。
+      // 0011 までの形に戻す（0009 が作った索引と、defer_tries の無い表）。
       sql.exec("DROP INDEX inbox_events_open");
       sql.exec("ALTER TABLE inbox_events DROP COLUMN defer_tries");
       sql.exec(
@@ -897,7 +897,7 @@ describe("マイグレーション 0011（行が入った DB に当てる）", (
       insert("failed", "failed", now - 1);
       const before = rows(storage);
 
-      m0011.up(sql);
+      m0012.up(sql);
 
       // 行はそのまま。足した列は 0。
       expect(rows(storage)).toEqual(before);
